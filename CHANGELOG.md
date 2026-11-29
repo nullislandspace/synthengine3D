@@ -1,3 +1,45 @@
+## [2.8] — 2026-11-29
+
+### Fixed — `se_mp3.c`, the MP3 playlist can see the SD card
+
+`playlist_scan()` reported the card as an empty directory. It listed it
+through `dir_open()`, the engine's own FatFs wrapper, because `opendir`
+resolved at link time and then failed to LOAD. FatFs paths are
+volume-relative and carry no mount point, so the wrapper stripped `/sd` or
+`/int` off the caller's path and tried four spellings. graceloader mounts
+`/int` first and `/sd` second and IDF hands out drive numbers in mount
+order, so the card is volume `1:` — and a listing that never tries `1:`
+answers "empty", which on a read is indistinguishable from a player who has
+nothing on the card.
+
+graceloader 2.8.5 rev 19 exports the POSIX dirent wrappers (`opendir` /
+`readdir` / `readdir_r` / `closedir`, alongside `remove` / `rename` /
+`unlink` / `access` / `mkdir` / `rmdir` / `stat` / `fstat`) through the same
+ESP-IDF VFS layer that already backed `open` / `read` / `write` (graceloader
+`8f833b1`). `playlist_scan()` calls `opendir` now: the caller's path goes to
+the VFS mount table unchanged, and directories are skipped on `d_type`.
+Four spellings and their stripping are gone, replaced by a readdir loop.
+
+**What a game has to do**: nothing in its own code — but its
+`fakelib/liball.so` has to export `opendir`. Pull the template before
+bumping the engine to this commit: an app built against an older liball
+links fine and then fails to load.
+
+Internal only — no header, no signature, no behaviour change for a game
+whose fakelib can resolve the symbols. MINOR.
+
+### Added — the engine is licensed MIT
+
+`LICENSE` is MIT, `(c) 2026 Rene Schickbauer`, with the `SE_TRI_GLOW`
+renderer feature Anne Jan Brouwer wrote carrying her own notice. The
+third-party code inside `src/internal/` keeps its own terms and is listed
+there — the `pdmp2` submodule (public domain), `minimp3` (CC0), `tinyusb`
+(MIT), the Hershey font tables (public domain) — so nothing in the engine is
+copyleft and a game that links it can license itself however it likes.
+`idf_component.yml` now declares `license: "MIT"`, which is what the
+component registry reports instead of "Unknown", and the README says the
+same.
+
 ## [2.7] — 2026-10-31
 
 ### Added — `se_stream.h`, `se_stream_reserve_permanent_memory()`: take the
