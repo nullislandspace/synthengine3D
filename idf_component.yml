@@ -1,4 +1,5 @@
 version: "0.0.0"
+license: "MIT"
 description: >-
   SynthEngine3D -- a reusable engine for Tanmatsu graceloader apps:
   per-pixel z-buffer software 3D renderer, object/emit framework, audio

@@ -122,3 +122,12 @@ The same `CMakeLists.txt` builds two ways (see [`docs/integration.md`](docs/inte
 - [`docs/configuration.md`](docs/configuration.md) — every `se_config.h` knob.
 - [`docs/integration.md`](docs/integration.md) — both build modes, dependencies, porting the display.
 - [`docs/testing.md`](docs/testing.md) — the host harness: run a game's scene code on a PC and check what each frame contains, with no device attached.
+
+---
+
+## License
+
+MIT — see [`LICENSE`](LICENSE). Everything in `include/` and `src/` that this
+engine wrote is MIT; the third-party code it vendors (`pdmp2`, `minimp3`,
+`tinyusb`, the Hershey font tables) stays public domain or MIT, so nothing in
+here is copyleft and an app linking it stays free to license however it likes.
