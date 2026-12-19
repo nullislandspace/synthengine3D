@@ -449,6 +449,15 @@ typedef struct {
     // per frame: wins under heavy overdraw (dense scenes), can lose under
     // light overdraw. Edges are unaffected (they never write depth).
     bool depth_order;
+    // Draw the triangles on both cores. The screen is cut into bands of
+    // columns, and each core takes the next free band until none is left,
+    // so the picture is bit for bit the same; lines and points are drawn
+    // afterwards on the caller's core. Built-in renderer only. A task on
+    // core 1 (priority 4, under the audio mixer) starts with the first
+    // frame that asks for it. While this is on, the times of
+    // scene_raster_stats() and scene_textured_stats() for triangles are
+    // summed over both cores: work, not wallclock.
+    bool dual_core;
 } se_scene_options_t;
 
 // Set / read the optional-pass configuration. Takes effect from the next

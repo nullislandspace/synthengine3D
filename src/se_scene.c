@@ -1,6 +1,7 @@
 #include "se_scene.h"
 
 #include <math.h>
+#include <stdatomic.h>      // the band counter (dual_core)
 #include <stdlib.h>         // qsort (depth-order pass)
 #include <string.h>
 
@@ -10,6 +11,9 @@
 #include "esp_log.h"
 #include "esp_memory_utils.h"  // esp_ptr_internal (depth-order gather buffers)
 #include "esp_timer.h"      // scene_raster_stats per-phase timing
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"  // the raster worker (dual_core)
 #include "se_light_internal.h"  // se_light_is_on / se_light_shade_tri
 #include "se_scene_internal.h"  // scene_textured_reserve (called by se_texture_load)
 
@@ -218,7 +222,7 @@ static int64_t      s_stat_pt_us   = 0;
 // Optional render passes (frustum cull / depth order). Both default OFF
 // so scene_render() is behaviour- and byte-identical to the no-op cut
 // until a game opts in. See scene_set_options().
-static se_scene_options_t s_opts = { false, false };
+static se_scene_options_t s_opts = { false, false, false };
 
 void scene_init(void) {
     // The combined depth+stamp plane is full-screen (SCENE_PIXELS uint32) —
@@ -297,16 +301,15 @@ static void viewport_apply(void);
 // --- Raster target ----------------------------------------------------------
 //
 // Everything a raster pass writes to, and the columns and rows it may
-// touch. The passes below read the target only through s_rt, never the
-// frame-level s_fb / s_ds / s_dz / s_vp_*, so one frame could be drawn
-// into more than one target; today scene_rasterize() points it at the
-// whole frame and nothing else does (`off` maps a frame index onto the
-// target's buffer, and is zero for the frame itself).
+// touch. The passes below read the target only through the `rt` they are
+// given, never the frame-level s_fb / s_ds / s_dz / s_vp_*, so one frame
+// can be drawn into more than one target (`off` maps a frame index onto
+// the target's buffer, and is zero for the frame itself).
 //
 // It arrived with the banded renderer, which drew one band of columns at
-// a time and has since been removed (CHANGELOG, 2.2). Kept because it is
-// what a second core would need: a per-worker context handed to the
-// passes, with the counters below per-worker too, summed at the end.
+// a time and has since been removed (CHANGELOG, 2.2). It is what the
+// two-core path hands each core: a target of its own, a band of columns
+// in it, and counters of its own, summed at the end (raster_dual).
 typedef struct {
     uint16_t* fb;      // colour; pixel i of the frame is fb[i - off]
     uint32_t* ds;      // stamped depth, used when !dz_on
@@ -317,10 +320,12 @@ typedef struct {
     int64_t   tri_px, tri_sp, ttri_px, ttri_sp;
 } raster_target_t;
 
+// The whole frame: what a custom renderer's passes draw into, and what
+// the bands of the two-core path are cut from.
 static raster_target_t s_rt;
 
-static inline int rt_index(int lx, int ly) {
-    return scene_index(lx, ly) - s_rt.off;
+static inline int rt_index(raster_target_t const* rt, int lx, int ly) {
+    return scene_index(lx, ly) - rt->off;
 }
 
 void scene_set_render_scale(int div) {
@@ -493,22 +498,31 @@ static inline int floor_i(float v) {
 // high end). Under PAX_O_ROT_CW a +1 logical-y step is a -1 step in
 // the fb / depth / stamp indices alike.
 //
+// Wholly left or right of the target's columns: nothing to draw. Asked
+// before any setup, since a band sees every triangle of the frame. The
+// same test the scan makes after its sort, so it changes no pixel.
+static inline bool beside_target(raster_target_t const* rt, float ax, float bx, float cx) {
+    float const l = (float)rt->vp_x0, r = (float)rt->vp_x1;
+    return (ax < l && bx < l && cx < l) || (ax > r && bx > r && cx > r);
+}
+
+//
 // Every run function exists twice over, one per depth plane: `d16`
 // is a compile-time constant at each call (the wrappers below), so each
 // copy's inner loop is branch-free on it.
 static inline __attribute__((always_inline))
-void scene_vrun_body(int lx, int y_top, int y_bot,
+void scene_vrun_body(raster_target_t* rt, int lx, int y_top, int y_bot,
                      float As, float Bs, float Cs, uint16_t packed, bool const d16) {
     uint16_t const frame = s_frame;
     uint32_t const fhi   = (uint32_t)frame << 16;   // stamp pre-shifted for the store
-    int const idx = rt_index(lx, y_top);
-    uint16_t* fp  = s_rt.fb + idx;
-    uint32_t* dp  = s_rt.ds + idx;
-    uint16_t* zp  = s_rt.dz + idx;
+    int const idx = rt_index(rt, lx, y_top);
+    uint16_t* fp  = rt->fb + idx;
+    uint32_t* dp  = rt->ds + idx;
+    uint16_t* zp  = rt->dz + idx;
     float     d   = As * (float)lx + Bs * (float)y_top + Cs;
     int       cnt = y_bot - y_top + 1;
-    s_rt.tri_px += cnt;
-    s_rt.tri_sp++;
+    rt->tri_px += cnt;
+    rt->tri_sp++;
     while (cnt-- > 0) {
         int di = (int)d;
         if (di < 0) di = 0;                      // sub-pixel edge overshoot guard
@@ -533,22 +547,23 @@ void scene_vrun_body(int lx, int y_top, int y_bot,
     }
 }
 
-static inline void scene_vrun(int lx, int y_top, int y_bot,
+static inline void scene_vrun(raster_target_t* rt, int lx, int y_top, int y_bot,
                               float As, float Bs, float Cs, uint16_t packed) {
-    if (lx < s_rt.vp_x0 || lx > s_rt.vp_x1) return;
-    if (y_top < s_rt.vp_y0) y_top = s_rt.vp_y0;
-    if (y_bot > s_rt.vp_y1) y_bot = s_rt.vp_y1;
+    if (lx < rt->vp_x0 || lx > rt->vp_x1) return;
+    if (y_top < rt->vp_y0) y_top = rt->vp_y0;
+    if (y_bot > rt->vp_y1) y_bot = rt->vp_y1;
     if (y_top > y_bot) return;
-    if (s_rt.dz_on) scene_vrun_body(lx, y_top, y_bot, As, Bs, Cs, packed, true);
-    else         scene_vrun_body(lx, y_top, y_bot, As, Bs, Cs, packed, false);
+    if (rt->dz_on) scene_vrun_body(rt, lx, y_top, y_bot, As, Bs, Cs, packed, true);
+    else         scene_vrun_body(rt, lx, y_top, y_bot, As, Bs, Cs, packed, false);
 }
 
 // Depth-tested flat-shaded triangle. Same logical-X column scan as
 // direct_565_tri (contiguous raw runs, cache-friendly). The depth
 // plane d = As*x + Bs*y + Cs (in encoded uint16 units) is derived
 // from the three vertices' 1/z values before the x-sort.
-static void scene_raster_tri(scene_vtx_t a, scene_vtx_t b, scene_vtx_t c,
+static void scene_raster_tri(raster_target_t* rt, scene_vtx_t a, scene_vtx_t b, scene_vtx_t c,
                              uint16_t packed) {
+    if (beside_target(rt, a.sx, b.sx, c.sx)) return;
     // Plane through the three (sx, sy, w) points; nz near zero is a
     // degenerate (zero-area) triangle — skip it.
     float const ex1 = b.sx - a.sx, ey1 = b.sy - a.sy, ew1 = b.w - a.w;
@@ -571,7 +586,7 @@ static void scene_raster_tri(scene_vtx_t a, scene_vtx_t b, scene_vtx_t c,
     if (x2 < x0) { tx=x0; ty=y0; x0=x2; y0=y2; x2=tx; y2=ty; }
     if (x2 < x1) { tx=x1; ty=y1; x1=x2; y1=y2; x2=tx; y2=ty; }
 
-    if (x2 < (float)s_rt.vp_x0 || x0 > (float)s_rt.vp_x1) return;
+    if (x2 < (float)rt->vp_x0 || x0 > (float)rt->vp_x1) return;
     if (x2 - x0 < 1e-6f) return;
 
     float const dydx_02 = (y2 - y0) / (x2 - x0);
@@ -581,8 +596,8 @@ static void scene_raster_tri(scene_vtx_t a, scene_vtx_t b, scene_vtx_t c,
     int ix_start =     ceil_i(x0);
     int ix_split =     ceil_i(x1);
     int ix_endex = 1 + floor_i(x2);
-    if (ix_start < s_rt.vp_x0)      ix_start = s_rt.vp_x0;
-    if (ix_endex > s_rt.vp_x1 + 1)  ix_endex = s_rt.vp_x1 + 1;
+    if (ix_start < rt->vp_x0)      ix_start = rt->vp_x0;
+    if (ix_endex > rt->vp_x1 + 1)  ix_endex = rt->vp_x1 + 1;
     if (ix_split < ix_start)      ix_split = ix_start;
     if (ix_split > ix_endex)      ix_split = ix_endex;
 
@@ -592,7 +607,7 @@ static void scene_raster_tri(scene_vtx_t a, scene_vtx_t b, scene_vtx_t c,
         float const yb = y0 + dydx_01 * dx;
         float yt, yz;
         if (ya < yb) { yt = ya; yz = yb; } else { yt = yb; yz = ya; }
-        scene_vrun(x, ceil_i(yt), floor_i(yz), As, Bs, Cs, packed);
+        scene_vrun(rt, x, ceil_i(yt), floor_i(yz), As, Bs, Cs, packed);
     }
     for (int x = ix_split; x < ix_endex; x++) {
         float const dx02 = (float)x - x0;
@@ -601,7 +616,7 @@ static void scene_raster_tri(scene_vtx_t a, scene_vtx_t b, scene_vtx_t c,
         float const yb   = y1 + dydx_12 * dx12;
         float yt, yz;
         if (ya < yb) { yt = ya; yz = yb; } else { yt = yb; yz = ya; }
-        scene_vrun(x, ceil_i(yt), floor_i(yz), As, Bs, Cs, packed);
+        scene_vrun(rt, x, ceil_i(yt), floor_i(yz), As, Bs, Cs, packed);
     }
 }
 
@@ -646,13 +661,13 @@ void se_scene_set_tint(uint8_t rg, uint8_t b) {
 }
 
 static inline __attribute__((always_inline))
-void scene_vrun_tex_body(int lx, int y_top, int y_bot, ttri_setup_t const* st, bool const d16) {
+void scene_vrun_tex_body(raster_target_t* rt, int lx, int y_top, int y_bot, ttri_setup_t const* st, bool const d16) {
     uint16_t const  frame = s_frame;
     uint32_t const  fhi   = (uint32_t)frame << 16;
-    int const       idx   = rt_index(lx, y_top);
-    uint16_t*       fp    = s_rt.fb + idx;
-    uint32_t*       dp    = s_rt.ds + idx;
-    uint16_t*       zp    = s_rt.dz + idx;
+    int const       idx   = rt_index(rt, lx, y_top);
+    uint16_t*       fp    = rt->fb + idx;
+    uint32_t*       dp    = rt->ds + idx;
+    uint16_t*       zp    = rt->dz + idx;
     float const     fx    = (float)lx, fy = (float)y_top;
     float           d     = st->Ad * fx + st->Bd * fy + st->Cd;
     float           us    = st->Au * fx + st->Bu * fy + st->Cu;
@@ -663,8 +678,8 @@ void scene_vrun_tex_body(int lx, int y_top, int y_bot, ttri_setup_t const* st, b
     uint32_t const  sh    = st->shade;
     bool const      rev   = s_rev;
     int             cnt   = y_bot - y_top + 1;
-    s_rt.ttri_px += cnt;
-    s_rt.ttri_sp++;
+    rt->ttri_px += cnt;
+    rt->ttri_sp++;
     while (cnt-- > 0) {
         int di = (int)d;
         if (di < 0) di = 0;
@@ -706,13 +721,13 @@ void scene_vrun_tex_body(int lx, int y_top, int y_bot, ttri_setup_t const* st, b
 // own. Both factors already carry the triangle's own shade, folded in at
 // setup, so this is the whole of the per-pixel cost.
 static inline __attribute__((always_inline))
-void scene_vrun_tex_tint_body(int lx, int y_top, int y_bot, ttri_setup_t const* st, bool const d16) {
+void scene_vrun_tex_tint_body(raster_target_t* rt, int lx, int y_top, int y_bot, ttri_setup_t const* st, bool const d16) {
     uint16_t const  frame = s_frame;
     uint32_t const  fhi   = (uint32_t)frame << 16;
-    int const       idx   = rt_index(lx, y_top);
-    uint16_t*       fp    = s_rt.fb + idx;
-    uint32_t*       dp    = s_rt.ds + idx;
-    uint16_t*       zp    = s_rt.dz + idx;
+    int const       idx   = rt_index(rt, lx, y_top);
+    uint16_t*       fp    = rt->fb + idx;
+    uint32_t*       dp    = rt->ds + idx;
+    uint16_t*       zp    = rt->dz + idx;
     float const     fx    = (float)lx, fy = (float)y_top;
     float           d     = st->Ad * fx + st->Bd * fy + st->Cd;
     float           us    = st->Au * fx + st->Bu * fy + st->Cu;
@@ -723,8 +738,8 @@ void scene_vrun_tex_tint_body(int lx, int y_top, int y_bot, ttri_setup_t const* 
     uint32_t const  shrg  = st->shade, shb = st->shade_b;
     bool const      rev   = s_rev;
     int             cnt   = y_bot - y_top + 1;
-    s_rt.ttri_px += cnt;
-    s_rt.ttri_sp++;
+    rt->ttri_px += cnt;
+    rt->ttri_sp++;
     while (cnt-- > 0) {
         int di = (int)d;
         if (di < 0) di = 0;
@@ -759,13 +774,13 @@ void scene_vrun_tex_tint_body(int lx, int y_top, int y_bot, ttri_setup_t const* 
 // sibling rather than a flag in the loop above, so opaque textures run
 // exactly the code they always did.
 static inline __attribute__((always_inline))
-void scene_vrun_tex_cutout_body(int lx, int y_top, int y_bot, ttri_setup_t const* st, bool const d16) {
+void scene_vrun_tex_cutout_body(raster_target_t* rt, int lx, int y_top, int y_bot, ttri_setup_t const* st, bool const d16) {
     uint16_t const  frame = s_frame;
     uint32_t const  fhi   = (uint32_t)frame << 16;
-    int const       idx   = rt_index(lx, y_top);
-    uint16_t*       fp    = s_rt.fb + idx;
-    uint32_t*       dp    = s_rt.ds + idx;
-    uint16_t*       zp    = s_rt.dz + idx;
+    int const       idx   = rt_index(rt, lx, y_top);
+    uint16_t*       fp    = rt->fb + idx;
+    uint32_t*       dp    = rt->ds + idx;
+    uint16_t*       zp    = rt->dz + idx;
     float const     fx    = (float)lx, fy = (float)y_top;
     float           d     = st->Ad * fx + st->Bd * fy + st->Cd;
     float           us    = st->Au * fx + st->Bu * fy + st->Cu;
@@ -776,8 +791,8 @@ void scene_vrun_tex_cutout_body(int lx, int y_top, int y_bot, ttri_setup_t const
     uint32_t const  sh    = st->shade;
     bool const      rev   = s_rev;
     int             cnt   = y_bot - y_top + 1;
-    s_rt.ttri_px += cnt;
-    s_rt.ttri_sp++;
+    rt->ttri_px += cnt;
+    rt->ttri_sp++;
     while (cnt-- > 0) {
         int di = (int)d;
         if (di < 0) di = 0;
@@ -811,13 +826,13 @@ void scene_vrun_tex_cutout_body(int lx, int y_top, int y_bot, ttri_setup_t const
 // The cut-out run, TINTED. See scene_vrun_tex_tint_body for the two
 // multiplies; everything else is its plain sibling above, unchanged.
 static inline __attribute__((always_inline))
-void scene_vrun_tex_cutout_tint_body(int lx, int y_top, int y_bot, ttri_setup_t const* st, bool const d16) {
+void scene_vrun_tex_cutout_tint_body(raster_target_t* rt, int lx, int y_top, int y_bot, ttri_setup_t const* st, bool const d16) {
     uint16_t const  frame = s_frame;
     uint32_t const  fhi   = (uint32_t)frame << 16;
-    int const       idx   = rt_index(lx, y_top);
-    uint16_t*       fp    = s_rt.fb + idx;
-    uint32_t*       dp    = s_rt.ds + idx;
-    uint16_t*       zp    = s_rt.dz + idx;
+    int const       idx   = rt_index(rt, lx, y_top);
+    uint16_t*       fp    = rt->fb + idx;
+    uint32_t*       dp    = rt->ds + idx;
+    uint16_t*       zp    = rt->dz + idx;
     float const     fx    = (float)lx, fy = (float)y_top;
     float           d     = st->Ad * fx + st->Bd * fy + st->Cd;
     float           us    = st->Au * fx + st->Bu * fy + st->Cu;
@@ -828,8 +843,8 @@ void scene_vrun_tex_cutout_tint_body(int lx, int y_top, int y_bot, ttri_setup_t 
     uint32_t const  shrg  = st->shade, shb = st->shade_b;
     bool const      rev   = s_rev;
     int             cnt   = y_bot - y_top + 1;
-    s_rt.ttri_px += cnt;
-    s_rt.ttri_sp++;
+    rt->ttri_px += cnt;
+    rt->ttri_sp++;
     while (cnt-- > 0) {
         int di = (int)d;
         if (di < 0) di = 0;
@@ -866,13 +881,13 @@ void scene_vrun_tex_cutout_tint_body(int lx, int y_top, int y_bot, ttri_setup_t 
 // above, so each channel is scaled on its own and held at its maximum.
 // A sibling again, chosen per triangle: only a glowing one runs it.
 static inline __attribute__((always_inline))
-void scene_vrun_tex_bright_body(int lx, int y_top, int y_bot, ttri_setup_t const* st, bool const d16) {
+void scene_vrun_tex_bright_body(raster_target_t* rt, int lx, int y_top, int y_bot, ttri_setup_t const* st, bool const d16) {
     uint16_t const  frame = s_frame;
     uint32_t const  fhi   = (uint32_t)frame << 16;
-    int const       idx   = rt_index(lx, y_top);
-    uint16_t*       fp    = s_rt.fb + idx;
-    uint32_t*       dp    = s_rt.ds + idx;
-    uint16_t*       zp    = s_rt.dz + idx;
+    int const       idx   = rt_index(rt, lx, y_top);
+    uint16_t*       fp    = rt->fb + idx;
+    uint32_t*       dp    = rt->ds + idx;
+    uint16_t*       zp    = rt->dz + idx;
     float const     fx    = (float)lx, fy = (float)y_top;
     float           d     = st->Ad * fx + st->Bd * fy + st->Cd;
     float           us    = st->Au * fx + st->Bu * fy + st->Cu;
@@ -883,8 +898,8 @@ void scene_vrun_tex_bright_body(int lx, int y_top, int y_bot, ttri_setup_t const
     uint32_t const  shrg  = st->shade, shb = st->shade_b;
     bool const      rev   = s_rev;
     int             cnt   = y_bot - y_top + 1;
-    s_rt.ttri_px += cnt;
-    s_rt.ttri_sp++;
+    rt->ttri_px += cnt;
+    rt->ttri_sp++;
     while (cnt-- > 0) {
         int di = (int)d;
         if (di < 0) di = 0;
@@ -916,37 +931,37 @@ void scene_vrun_tex_bright_body(int lx, int y_top, int y_bot, ttri_setup_t const
     }
 }
 
-static inline void scene_vrun_tex(int lx, int y_top, int y_bot, ttri_setup_t const* st) {
-    if (lx < s_rt.vp_x0 || lx > s_rt.vp_x1) return;
-    if (y_top < s_rt.vp_y0) y_top = s_rt.vp_y0;
-    if (y_bot > s_rt.vp_y1) y_bot = s_rt.vp_y1;
+static inline void scene_vrun_tex(raster_target_t* rt, int lx, int y_top, int y_bot, ttri_setup_t const* st) {
+    if (lx < rt->vp_x0 || lx > rt->vp_x1) return;
+    if (y_top < rt->vp_y0) y_top = rt->vp_y0;
+    if (y_bot > rt->vp_y1) y_bot = rt->vp_y1;
     if (y_top > y_bot) return;
     if (st->shade > 32u || st->shade_b > 32u) {
-        if (s_rt.dz_on) scene_vrun_tex_bright_body(lx, y_top, y_bot, st, true);
-        else         scene_vrun_tex_bright_body(lx, y_top, y_bot, st, false);
+        if (rt->dz_on) scene_vrun_tex_bright_body(rt, lx, y_top, y_bot, st, true);
+        else         scene_vrun_tex_bright_body(rt, lx, y_top, y_bot, st, false);
         return;
     }
     if (s_tint_on) {
-        if (s_rt.dz_on) scene_vrun_tex_tint_body(lx, y_top, y_bot, st, true);
-        else         scene_vrun_tex_tint_body(lx, y_top, y_bot, st, false);
+        if (rt->dz_on) scene_vrun_tex_tint_body(rt, lx, y_top, y_bot, st, true);
+        else         scene_vrun_tex_tint_body(rt, lx, y_top, y_bot, st, false);
         return;
     }
-    if (s_rt.dz_on) scene_vrun_tex_body(lx, y_top, y_bot, st, true);
-    else         scene_vrun_tex_body(lx, y_top, y_bot, st, false);
+    if (rt->dz_on) scene_vrun_tex_body(rt, lx, y_top, y_bot, st, true);
+    else         scene_vrun_tex_body(rt, lx, y_top, y_bot, st, false);
 }
 
-static inline void scene_vrun_tex_cutout(int lx, int y_top, int y_bot, ttri_setup_t const* st) {
-    if (lx < s_rt.vp_x0 || lx > s_rt.vp_x1) return;
-    if (y_top < s_rt.vp_y0) y_top = s_rt.vp_y0;
-    if (y_bot > s_rt.vp_y1) y_bot = s_rt.vp_y1;
+static inline void scene_vrun_tex_cutout(raster_target_t* rt, int lx, int y_top, int y_bot, ttri_setup_t const* st) {
+    if (lx < rt->vp_x0 || lx > rt->vp_x1) return;
+    if (y_top < rt->vp_y0) y_top = rt->vp_y0;
+    if (y_bot > rt->vp_y1) y_bot = rt->vp_y1;
     if (y_top > y_bot) return;
     if (s_tint_on) {
-        if (s_rt.dz_on) scene_vrun_tex_cutout_tint_body(lx, y_top, y_bot, st, true);
-        else         scene_vrun_tex_cutout_tint_body(lx, y_top, y_bot, st, false);
+        if (rt->dz_on) scene_vrun_tex_cutout_tint_body(rt, lx, y_top, y_bot, st, true);
+        else         scene_vrun_tex_cutout_tint_body(rt, lx, y_top, y_bot, st, false);
         return;
     }
-    if (s_rt.dz_on) scene_vrun_tex_cutout_body(lx, y_top, y_bot, st, true);
-    else         scene_vrun_tex_cutout_body(lx, y_top, y_bot, st, false);
+    if (rt->dz_on) scene_vrun_tex_cutout_body(rt, lx, y_top, y_bot, st, true);
+    else         scene_vrun_tex_cutout_body(rt, lx, y_top, y_bot, st, false);
 }
 
 // HALF-TRANSPARENT (SE_TRI_BLEND): the texel is mixed 50/50 with what is
@@ -976,14 +991,14 @@ static inline void scene_vrun_tex_cutout(int lx, int y_top, int y_bot, ttri_setu
 // a second time. Without the depth write every water quad would have a
 // darker diagonal across it.
 static inline __attribute__((always_inline))
-void scene_vrun_tex_blend_body(int lx, int y_top, int y_bot, ttri_setup_t const* st, bool const d16,
+void scene_vrun_tex_blend_body(raster_target_t* rt, int lx, int y_top, int y_bot, ttri_setup_t const* st, bool const d16,
                                bool const tint) {
     uint16_t const  frame = s_frame;
     uint32_t const  fhi   = (uint32_t)frame << 16;
-    int const       idx   = rt_index(lx, y_top);
-    uint16_t*       fp    = s_rt.fb + idx;
-    uint32_t*       dp    = s_rt.ds + idx;
-    uint16_t*       zp    = s_rt.dz + idx;
+    int const       idx   = rt_index(rt, lx, y_top);
+    uint16_t*       fp    = rt->fb + idx;
+    uint32_t*       dp    = rt->ds + idx;
+    uint16_t*       zp    = rt->dz + idx;
     float const     fx    = (float)lx, fy = (float)y_top;
     float           d     = st->Ad * fx + st->Bd * fy + st->Cd;
     float           us    = st->Au * fx + st->Bu * fy + st->Cu;
@@ -995,8 +1010,8 @@ void scene_vrun_tex_blend_body(int lx, int y_top, int y_bot, ttri_setup_t const*
     uint32_t const  shrg  = st->shade, shb = st->shade_b;
     bool const      rev   = s_rev;
     int             cnt   = y_bot - y_top + 1;
-    s_rt.ttri_px += cnt;
-    s_rt.ttri_sp++;
+    rt->ttri_px += cnt;
+    rt->ttri_sp++;
     while (cnt-- > 0) {
         int di = (int)d;
         if (di < 0) di = 0;
@@ -1039,22 +1054,23 @@ void scene_vrun_tex_blend_body(int lx, int y_top, int y_bot, ttri_setup_t const*
     }
 }
 
-static inline void scene_vrun_tex_blend(int lx, int y_top, int y_bot, ttri_setup_t const* st) {
-    if (lx < s_rt.vp_x0 || lx > s_rt.vp_x1) return;
-    if (y_top < s_rt.vp_y0) y_top = s_rt.vp_y0;
-    if (y_bot > s_rt.vp_y1) y_bot = s_rt.vp_y1;
+static inline void scene_vrun_tex_blend(raster_target_t* rt, int lx, int y_top, int y_bot, ttri_setup_t const* st) {
+    if (lx < rt->vp_x0 || lx > rt->vp_x1) return;
+    if (y_top < rt->vp_y0) y_top = rt->vp_y0;
+    if (y_bot > rt->vp_y1) y_bot = rt->vp_y1;
     if (y_top > y_bot) return;
     if (s_tint_on) {
-        if (s_rt.dz_on) scene_vrun_tex_blend_body(lx, y_top, y_bot, st, true, true);
-        else            scene_vrun_tex_blend_body(lx, y_top, y_bot, st, false, true);
+        if (rt->dz_on) scene_vrun_tex_blend_body(rt, lx, y_top, y_bot, st, true, true);
+        else            scene_vrun_tex_blend_body(rt, lx, y_top, y_bot, st, false, true);
         return;
     }
-    if (s_rt.dz_on) scene_vrun_tex_blend_body(lx, y_top, y_bot, st, true, false);
-    else            scene_vrun_tex_blend_body(lx, y_top, y_bot, st, false, false);
+    if (rt->dz_on) scene_vrun_tex_blend_body(rt, lx, y_top, y_bot, st, true, false);
+    else            scene_vrun_tex_blend_body(rt, lx, y_top, y_bot, st, false, false);
 }
 
-static void scene_raster_ttri(se_ttri_t const* t) {
+static void scene_raster_ttri(raster_target_t* rt, se_ttri_t const* t) {
     se_tvtx_t const a = t->v[0], b = t->v[1], c = t->v[2];
+    if (beside_target(rt, a.sx, b.sx, c.sx)) return;
     float const ex1 = b.sx - a.sx, ey1 = b.sy - a.sy;
     float const ex2 = c.sx - a.sx, ey2 = c.sy - a.sy;
     float const nz  = ex1 * ey2 - ey1 * ex2;
@@ -1100,7 +1116,7 @@ static void scene_raster_ttri(se_ttri_t const* t) {
     if (x2 < x0) { tx=x0; ty=y0; x0=x2; y0=y2; x2=tx; y2=ty; }
     if (x2 < x1) { tx=x1; ty=y1; x1=x2; y1=y2; x2=tx; y2=ty; }
 
-    if (x2 < (float)s_rt.vp_x0 || x0 > (float)s_rt.vp_x1) return;
+    if (x2 < (float)rt->vp_x0 || x0 > (float)rt->vp_x1) return;
     if (x2 - x0 < 1e-6f) return;
 
     float const dydx_02 = (y2 - y0) / (x2 - x0);
@@ -1110,8 +1126,8 @@ static void scene_raster_ttri(se_ttri_t const* t) {
     int ix_start =     ceil_i(x0);
     int ix_split =     ceil_i(x1);
     int ix_endex = 1 + floor_i(x2);
-    if (ix_start < s_rt.vp_x0)      ix_start = s_rt.vp_x0;
-    if (ix_endex > s_rt.vp_x1 + 1)  ix_endex = s_rt.vp_x1 + 1;
+    if (ix_start < rt->vp_x0)      ix_start = rt->vp_x0;
+    if (ix_endex > rt->vp_x1 + 1)  ix_endex = rt->vp_x1 + 1;
     if (ix_split < ix_start)      ix_split = ix_start;
     if (ix_split > ix_endex)      ix_split = ix_endex;
 
@@ -1121,9 +1137,9 @@ static void scene_raster_ttri(se_ttri_t const* t) {
         float const yb = y0 + dydx_01 * dx;
         float yt, yz;
         if (ya < yb) { yt = ya; yz = yb; } else { yt = yb; yz = ya; }
-        if (blend)       scene_vrun_tex_blend(x, ceil_i(yt), floor_i(yz), &st);
-        else if (cutout) scene_vrun_tex_cutout(x, ceil_i(yt), floor_i(yz), &st);
-        else             scene_vrun_tex(x, ceil_i(yt), floor_i(yz), &st);
+        if (blend)       scene_vrun_tex_blend(rt, x, ceil_i(yt), floor_i(yz), &st);
+        else if (cutout) scene_vrun_tex_cutout(rt, x, ceil_i(yt), floor_i(yz), &st);
+        else             scene_vrun_tex(rt, x, ceil_i(yt), floor_i(yz), &st);
     }
     for (int x = ix_split; x < ix_endex; x++) {
         float const dx02 = (float)x - x0;
@@ -1132,9 +1148,9 @@ static void scene_raster_ttri(se_ttri_t const* t) {
         float const yb   = y1 + dydx_12 * dx12;
         float yt, yz;
         if (ya < yb) { yt = ya; yz = yb; } else { yt = yb; yz = ya; }
-        if (blend)       scene_vrun_tex_blend(x, ceil_i(yt), floor_i(yz), &st);
-        else if (cutout) scene_vrun_tex_cutout(x, ceil_i(yt), floor_i(yz), &st);
-        else             scene_vrun_tex(x, ceil_i(yt), floor_i(yz), &st);
+        if (blend)       scene_vrun_tex_blend(rt, x, ceil_i(yt), floor_i(yz), &st);
+        else if (cutout) scene_vrun_tex_cutout(rt, x, ceil_i(yt), floor_i(yz), &st);
+        else             scene_vrun_tex(rt, x, ceil_i(yt), floor_i(yz), &st);
     }
 }
 
@@ -1142,7 +1158,7 @@ void se_scene_raster_textured(void) {
     if (s_ttris == NULL || s_fb == NULL || s_ds == NULL) return;
     int64_t const t0 = esp_timer_get_time();
     for (int i = 0; i < s_ttri_n; i++) {
-        scene_raster_ttri(&s_ttris[i]);
+        scene_raster_ttri(&s_rt, &s_ttris[i]);
     }
     s_stat_ttri_us = esp_timer_get_time() - t0;
 }
@@ -1153,7 +1169,7 @@ void se_scene_raster_textured(void) {
 // interpolated along it; tests the depth buffer (with the
 // SCENE_LINE_BIAS nudge baked into the endpoint depths) but never
 // writes it — an edge is an overlay, not a depth occluder.
-static void scene_raster_line(scene_vtx_t a, scene_vtx_t b, uint16_t packed) {
+static void scene_raster_line(raster_target_t const* rt, scene_vtx_t a, scene_vtx_t b, uint16_t packed) {
     int const x0 = (int)lroundf(a.sx), y0 = (int)lroundf(a.sy);
     int const x1 = (int)lroundf(b.sx), y1 = (int)lroundf(b.sy);
 
@@ -1173,16 +1189,16 @@ static void scene_raster_line(scene_vtx_t a, scene_vtx_t b, uint16_t packed) {
     int     const ptr_dx = (sx > 0) ? s_raw_stride : -s_raw_stride;
     int     const ptr_dy = (sy > 0) ? -1 : 1;
 
-    int const idx = rt_index(x0, y0);
-    uint16_t* fp  = s_rt.fb + idx;
-    uint32_t* dp  = s_rt.ds + idx;
-    uint16_t* zp  = s_rt.dz + idx;
-    bool const d16 = s_rt.dz_on;
+    int const idx = rt_index(rt, x0, y0);
+    uint16_t* fp  = rt->fb + idx;
+    uint32_t* dp  = rt->ds + idx;
+    uint16_t* zp  = rt->dz + idx;
+    bool const d16 = rt->dz_on;
     int       lx  = x0;
     int       ly  = y0;
 
     while (1) {
-        if (lx >= s_rt.vp_x0 && lx <= s_rt.vp_x1 && ly >= s_rt.vp_y0 && ly <= s_rt.vp_y1) {
+        if (lx >= rt->vp_x0 && lx <= rt->vp_x1 && ly >= rt->vp_y0 && ly <= rt->vp_y1) {
             int di = (int)d;
             if (di < 0) di = 0;
             uint16_t const stored =
@@ -1479,22 +1495,22 @@ void scene_point(float x, float y, float z, uint32_t argb) {
 
 // Depth-tested, never depth-writing single pixels (as the edges, without
 // their bias: a point is not drawn over a face it belongs to).
-static inline void scene_raster_point(se_pt_t const* pt) {
+static inline void scene_raster_point(raster_target_t const* rt, se_pt_t const* pt) {
     int const x = (int)lroundf(pt->v.sx), y = (int)lroundf(pt->v.sy);
-    if (x < s_rt.vp_x0 || x > s_rt.vp_x1 || y < s_rt.vp_y0 || y > s_rt.vp_y1) return;
-    int const      idx    = rt_index(x, y);
+    if (x < rt->vp_x0 || x > rt->vp_x1 || y < rt->vp_y0 || y > rt->vp_y1) return;
+    int const      idx    = rt_index(rt, x, y);
     uint16_t const stored =
-        s_rt.dz_on ? s_rt.dz[idx] : ((uint16_t)(s_rt.ds[idx] >> 16) == s_frame) ? (uint16_t)s_rt.ds[idx] : 0;
+        rt->dz_on ? rt->dz[idx] : ((uint16_t)(rt->ds[idx] >> 16) == s_frame) ? (uint16_t)rt->ds[idx] : 0;
     int di = (int)(pt->v.w * SCENE_DEPTH_SCALE);
     if (di < 0) di = 0;
-    if ((uint16_t)di >= stored) s_rt.fb[idx] = pt->packed;
+    if ((uint16_t)di >= stored) rt->fb[idx] = pt->packed;
 }
 
 void se_scene_raster_points(void) {
     if (s_pts == NULL || s_fb == NULL || s_ds == NULL) return;
     int64_t const t0 = esp_timer_get_time();
     for (int i = 0; i < s_pt_n; i++) {
-        scene_raster_point(&s_pts[i]);
+        scene_raster_point(&s_rt, &s_pts[i]);
     }
     s_stat_pt_us = esp_timer_get_time() - t0;
 }
@@ -1517,6 +1533,7 @@ void scene_set_options(se_scene_options_t const* opts) {
     if (opts == NULL) {
         s_opts.frustum_cull = false;
         s_opts.depth_order  = false;
+        s_opts.dual_core    = false;
     } else {
         s_opts = *opts;
     }
@@ -1781,25 +1798,138 @@ static void zbuf_prepare(void* user) {
     (void)user;   // cull + order run centrally, before the renderer's prepare
 }
 
+// --- Both cores (se_scene_options_t.dual_core) ------------------------
+//
+// The SCREEN is split, not the triangle list: the viewport is cut into
+// bands of columns, and whoever draws a band walks every triangle of the
+// frame in list order and draws only its own columns. So no pixel is
+// ever touched by two cores, the order in which triangles reach a pixel
+// is the list's (blending depends on it), and since every column's span
+// is worked out from its own x, never from the column before it, the
+// picture is bit for bit the one-core picture.
+//
+// Both cores take the next band from one counter until none is left, so
+// a frame with everything on one side still keeps both busy, and a core
+// the audio mixer interrupts simply takes fewer.
+//
+// Everything the two share sits in internal RAM: the app's own .bss may
+// be in PSRAM, which is no place for an atomic.
+#define RASTER_BANDS         8
+#define RASTER_WORKER_CORE   1     // the render loop is on core 0
+#define RASTER_WORKER_PRIO   4     // under the mixer, the MP3 decoder and se_stream
+#define RASTER_WORKER_STACK  4096  // bytes
+
+typedef struct {
+    atomic_int        next;        // the next band nobody has taken
+    SemaphoreHandle_t go, done;
+    raster_target_t   part[2];     // what each core drew: [0] the caller, [1] the worker
+    int64_t           tri_us[2], ttri_us[2];
+} raster_job_t;
+
+static raster_job_t* s_job        = NULL;
+static bool          s_job_failed = false;   // could not be set up: stay on one core
+
+static void raster_bands(int who) {
+    raster_target_t* const rt    = &s_job->part[who];
+    int const              x0    = s_rt.vp_x0;
+    int const              width = s_rt.vp_x1 - x0 + 1;
+    for (;;) {
+        int const band = atomic_fetch_add(&s_job->next, 1);
+        if (band >= RASTER_BANDS) return;
+        rt->vp_x0 = x0 + width * band / RASTER_BANDS;
+        rt->vp_x1 = x0 + width * (band + 1) / RASTER_BANDS - 1;
+        if (rt->vp_x0 > rt->vp_x1) continue;
+        int64_t const t0 = esp_timer_get_time();
+        for (int i = 0; i < s_tri_n; i++) {
+            scene_raster_tri(rt, s_tris[i].v[0], s_tris[i].v[1], s_tris[i].v[2], s_tris[i].packed);
+        }
+        int64_t const t1 = esp_timer_get_time();
+        if (s_ttris != NULL) {
+            for (int i = 0; i < s_ttri_n; i++) scene_raster_ttri(rt, &s_ttris[i]);
+        }
+        s_job->tri_us[who]  += t1 - t0;
+        s_job->ttri_us[who] += esp_timer_get_time() - t1;
+    }
+}
+
+static void raster_worker_task(void* arg) {
+    (void)arg;
+    for (;;) {
+        xSemaphoreTake(s_job->go, portMAX_DELAY);
+        raster_bands(1);
+        xSemaphoreGive(s_job->done);
+    }
+}
+
+static bool raster_worker_start(void) {
+    if (s_job != NULL) return true;
+    if (s_job_failed) return false;
+    raster_job_t* const job = heap_caps_calloc(1, sizeof(*job), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (job != NULL) {
+        job->go   = xSemaphoreCreateBinary();
+        job->done = xSemaphoreCreateBinary();
+        s_job     = job;   // the task reads it as soon as it runs
+        if (job->go != NULL && job->done != NULL &&
+            xTaskCreatePinnedToCore(raster_worker_task, "se_raster", RASTER_WORKER_STACK, NULL,
+                                    RASTER_WORKER_PRIO, NULL, RASTER_WORKER_CORE) == pdPASS) {
+            return true;
+        }
+        s_job = NULL;
+        if (job->go != NULL) vSemaphoreDelete(job->go);
+        if (job->done != NULL) vSemaphoreDelete(job->done);
+        heap_caps_free(job);
+    }
+    s_job_failed = true;
+    ESP_LOGW(TAG, "no second raster core: drawing on one");
+    return false;
+}
+
+// The flat and the textured triangles, on both cores. False: not set up,
+// nothing drawn, the caller does it alone.
+static bool raster_dual(void) {
+    if (!s_opts.dual_core || !raster_worker_start()) return false;
+    for (int i = 0; i < 2; i++) {
+        s_job->part[i]    = s_rt;   // the counters in it are still zero
+        s_job->tri_us[i]  = 0;
+        s_job->ttri_us[i] = 0;
+    }
+    atomic_store(&s_job->next, 0);
+    xSemaphoreGive(s_job->go);
+    raster_bands(0);
+    // Always waited for, even when it got no band: the next pass reuses
+    // the job, the lists and the target.
+    xSemaphoreTake(s_job->done, portMAX_DELAY);
+    for (int i = 0; i < 2; i++) {
+        s_rt.tri_px  += s_job->part[i].tri_px;
+        s_rt.tri_sp  += s_job->part[i].tri_sp;
+        s_rt.ttri_px += s_job->part[i].ttri_px;
+        s_rt.ttri_sp += s_job->part[i].ttri_sp;
+    }
+    s_stat_tri_us  = s_job->tri_us[0] + s_job->tri_us[1];
+    s_stat_ttri_us = s_job->ttri_us[0] + s_job->ttri_us[1];
+    return true;
+}
+
 static void zbuf_rasterize(void* user) {
     (void)user;
-    int64_t const t_r0 = esp_timer_get_time();
-    // Triangles first (per-pixel z-test makes their order irrelevant), in
-    // submission order -- identical to the old immediate path.
-    for (int i = 0; i < s_tri_n; i++) {
-        scene_raster_tri(s_tris[i].v[0], s_tris[i].v[1], s_tris[i].v[2], s_tris[i].packed);
+    if (!raster_dual()) {
+        int64_t const t_r0 = esp_timer_get_time();
+        // Triangles first (per-pixel z-test makes their order irrelevant), in
+        // submission order -- identical to the old immediate path.
+        for (int i = 0; i < s_tri_n; i++) {
+            scene_raster_tri(&s_rt, s_tris[i].v[0], s_tris[i].v[1], s_tris[i].v[2], s_tris[i].packed);
+        }
+        s_stat_tri_us = esp_timer_get_time() - t_r0;
+        // Then the textured triangles, z-tested against the flat ones (timed
+        // separately, inside se_scene_raster_textured).
+        se_scene_raster_textured();
     }
-    int64_t const t_r1 = esp_timer_get_time();
-    // Then the textured triangles, z-tested against the flat ones (timed
-    // separately, inside se_scene_raster_textured).
-    se_scene_raster_textured();
     int64_t const t_r1b = esp_timer_get_time();
     // Then the wireframe edges, z-tested against the depth the tris wrote.
     for (int i = 0; i < s_line_n; i++) {
-        scene_raster_line(s_lines[i].v[0], s_lines[i].v[1], s_lines[i].packed);
+        scene_raster_line(&s_rt, s_lines[i].v[0], s_lines[i].v[1], s_lines[i].packed);
     }
     int64_t const t_r2 = esp_timer_get_time();
-    s_stat_tri_us  = t_r1 - t_r0;
     s_stat_line_us = t_r2 - t_r1b;
     // Points last, over everything (timed inside, like the textured pass).
     se_scene_raster_points();

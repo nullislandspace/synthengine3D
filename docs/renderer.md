@@ -147,6 +147,10 @@ se_scene_options_t o = scene_get_options();   // get-modify-set to flip one
   the depth test with no framebuffer write (early-z). Costs an O(n log n) sort
   per frame: a win under heavy overdraw (dense scenes), can lose under light
   overdraw — measure it. Edges are never sorted (they don't write depth).
+- **`dual_core`** — draws the triangles on both cores. The screen is cut into
+  bands of columns, and each core takes the next free band, so the picture is
+  bit for bit the same. It starts a task on core 1 at priority 4. Built-in
+  renderer only; lines and points stay on the caller's core.
 
 **Recommended starting point: `frustum_cull` on, `depth_order` off.** In the
 source game's on-device A/B, frustum cull was a strict win in every scene
@@ -344,7 +348,7 @@ hardware allows and the gap could not be closed. It was removed, and its
 
 What survives is the **raster target**: the passes draw through one struct
 describing where they write, rather than the frame-level buffers. That is
-what a second core would need.
+what `dual_core` hands each core: a target of its own, one band of columns.
 
 ## What the engine does and doesn't do
 
