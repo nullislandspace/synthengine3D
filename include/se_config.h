@@ -285,6 +285,16 @@
 #define SE_SCENE_LINE_CAP  4096
 #endif
 
+// The raster worker's priority on core 1 (se_scene_options_t.dual_core).
+// 4 is under the audio mixer, the MP3 decoder and se_stream, which have
+// deadlines. Keep a game's own background work on core 1 BELOW this
+// number: at the same priority the two take turns a whole tick at a time
+// (10 ms at 100 Hz), and a frame waits for a worker that loses its turn
+// in the middle of a band.
+#ifndef SE_SCENE_WORKER_PRIO
+#define SE_SCENE_WORKER_PRIO  4
+#endif
+
 // Textured triangles one frame can hold. The list is separate from the
 // flat-triangle list and costs nothing until the first texture is loaded
 // (it is allocated then, internal SRAM first, PSRAM as the fallback). At
