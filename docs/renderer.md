@@ -149,8 +149,9 @@ se_scene_options_t o = scene_get_options();   // get-modify-set to flip one
   overdraw — measure it. Edges are never sorted (they don't write depth).
 - **`dual_core`** — draws the triangles on both cores. The screen is cut into
   bands of columns, and each core takes the next free band, so the picture is
-  bit for bit the same. It starts a task on core 1 at priority 4. Built-in
-  renderer only; lines and points stay on the caller's core.
+  bit for bit the same. It starts a task on core 1
+  (`SE_SCENE_WORKER_PRIO`), so it is for games with time to spare there: one
+  that loads its world on core 1 loads it more slowly. Built-in renderer only; lines and points stay on the caller's core.
 
 **Recommended starting point: `frustum_cull` on, `depth_order` off.** In the
 source game's on-device A/B, frustum cull was a strict win in every scene

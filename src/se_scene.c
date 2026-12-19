@@ -1812,15 +1812,22 @@ static void zbuf_prepare(void* user) {
 // a frame with everything on one side still keeps both busy, and a core
 // the audio mixer interrupts simply takes fewer.
 //
+// The caller never waits for a worker that has not begun. Whoever sets
+// `claimed` first has the worker's half of the job: the worker, when it
+// gets to run, or the caller, when it has drawn every band itself and
+// calls the worker off. So a core 1 that is busy with something more
+// urgent costs the frame the help, not the wait. A worker interrupted in
+// the middle of a band is still waited for: see SE_SCENE_WORKER_PRIO.
+//
 // Everything the two share sits in internal RAM: the app's own .bss may
 // be in PSRAM, which is no place for an atomic.
 #define RASTER_BANDS         8
 #define RASTER_WORKER_CORE   1     // the render loop is on core 0
-#define RASTER_WORKER_PRIO   4     // under the mixer, the MP3 decoder and se_stream
 #define RASTER_WORKER_STACK  4096  // bytes
 
 typedef struct {
     atomic_int        next;        // the next band nobody has taken
+    atomic_int        claimed;     // 0: the worker may still join this job
     SemaphoreHandle_t go, done;
     raster_target_t   part[2];     // what each core drew: [0] the caller, [1] the worker
     int64_t           tri_us[2], ttri_us[2];
@@ -1856,6 +1863,7 @@ static void raster_worker_task(void* arg) {
     (void)arg;
     for (;;) {
         xSemaphoreTake(s_job->go, portMAX_DELAY);
+        if (atomic_exchange(&s_job->claimed, 1) != 0) continue;  // called off
         raster_bands(1);
         xSemaphoreGive(s_job->done);
     }
@@ -1868,10 +1876,11 @@ static bool raster_worker_start(void) {
     if (job != NULL) {
         job->go   = xSemaphoreCreateBinary();
         job->done = xSemaphoreCreateBinary();
+        atomic_init(&job->claimed, 1);   // no job yet
         s_job     = job;   // the task reads it as soon as it runs
         if (job->go != NULL && job->done != NULL &&
             xTaskCreatePinnedToCore(raster_worker_task, "se_raster", RASTER_WORKER_STACK, NULL,
-                                    RASTER_WORKER_PRIO, NULL, RASTER_WORKER_CORE) == pdPASS) {
+                                    SE_SCENE_WORKER_PRIO, NULL, RASTER_WORKER_CORE) == pdPASS) {
             return true;
         }
         s_job = NULL;
@@ -1894,11 +1903,13 @@ static bool raster_dual(void) {
         s_job->ttri_us[i] = 0;
     }
     atomic_store(&s_job->next, 0);
+    atomic_store(&s_job->claimed, 0);   // last: from here on the worker may read the job
     xSemaphoreGive(s_job->go);
     raster_bands(0);
-    // Always waited for, even when it got no band: the next pass reuses
-    // the job, the lists and the target.
-    xSemaphoreTake(s_job->done, portMAX_DELAY);
+    // A worker that has begun is waited for, even if it got no band: the
+    // next pass reuses the job, the lists and the target. One that has
+    // not is called off.
+    if (atomic_exchange(&s_job->claimed, 1) != 0) xSemaphoreTake(s_job->done, portMAX_DELAY);
     for (int i = 0; i < 2; i++) {
         s_rt.tri_px  += s_job->part[i].tri_px;
         s_rt.tri_sp  += s_job->part[i].tri_sp;

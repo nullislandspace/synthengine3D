@@ -3,9 +3,9 @@
 ### Added — `se_scene_options_t.dual_core`, triangles on both cores
 
 Opt in with `scene_set_options()`. The viewport is cut into eight bands of
-columns. The render loop's core and a worker task on core 1 (priority 4,
-under the audio mixer, the MP3 decoder and `se_stream`) each take the next
-free band, walk every triangle in list order, and draw only their own
+columns. The render loop's core and a worker task on core 1
+(`SE_SCENE_WORKER_PRIO`, 4 by default: under the audio mixer, the MP3 decoder
+and `se_stream`) each take the next free band, walk every triangle in list order, and draw only their own
 columns. Lines and points follow on the caller's core.
 
 The picture is bit for bit the one-core picture: no pixel belongs to two
@@ -24,6 +24,24 @@ PPA's upscale):
 | Full resolution | 100.6 to 149.0 ms | 62.2 to 103.3 ms |
 
 28 frames drawn both ways on the badge had the same pixels.
+
+The render loop does not wait for a worker that has not begun: it draws every
+band itself and calls the worker off. A worker that loses core 1 in the middle
+of a band is waited for, so a game's own work on core 1 belongs below
+`SE_SCENE_WORKER_PRIO`.
+
+It is for games with time to spare on core 1. SynthMiner, whose chunk worker
+fills that core, is the counter-example (its `flight` test, 30 s a run, one run
+each):
+
+| | Chunk jobs done | Frames that waited over 5 ms |
+|---|---|---|
+| One core | 238 | none |
+| Two cores, chunk worker at 4 | 176 | 38 of 725 |
+| Two cores, chunk worker at 3 | 155 | none |
+
+Frames came faster (21, 25 and 30 a second), but partly because less of the
+world had been loaded: more pop-in.
 
 **What a game has to do**: nothing; it is off by default. With it on, the
 triangle times of `scene_raster_stats()` and `scene_textured_stats()` are

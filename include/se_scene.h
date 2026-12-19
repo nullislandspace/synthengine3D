@@ -453,8 +453,9 @@ typedef struct {
     // columns, and each core takes the next free band until none is left,
     // so the picture is bit for bit the same; lines and points are drawn
     // afterwards on the caller's core. Built-in renderer only. A task on
-    // core 1 (priority 4, under the audio mixer) starts with the first
-    // frame that asks for it. While this is on, the times of
+    // core 1 (SE_SCENE_WORKER_PRIO, se_config.h) starts with the first
+    // frame that asks for it. For a game with time to spare on core 1:
+    // one that keeps it busy gets less of that work done. While this is on, the times of
     // scene_raster_stats() and scene_textured_stats() for triangles are
     // summed over both cores: work, not wallclock.
     bool dual_core;
