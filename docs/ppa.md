@@ -28,6 +28,7 @@ later by `se_ppa_wait_job`):
 | `se_ppa_blit_rect(fb, job_id, layer, sx, sy, w, h, dx, dy)` | SRM (1:1) | copy a `w×h` sub-rect of a layer to `(dx,dy)` |
 | `se_ppa_blend_key(fb, job_id, layer, dst_y_top, ck_lo, ck_hi)` | BLEND | composite a layer with a foreground colour-key |
 | `se_ppa_blit_scaled(fb, job_id, layer, factor)` | SRM (scaled) | the whole layer scaled up by an integer factor, at the top-left — the upscale of a quarter-resolution frame |
+| `se_ppa_blit_scaled_rect(fb, job_id, layer, src_x, src_y, w, h, dst_x, dst_y, factor)` | SRM (scaled) | the same for a part of the layer; its outermost pixels are interpolated without their neighbours |
 
 Geometry and orientation are read off the `pax_buf_t` arguments — you think in
 **logical** (post-orientation) screen coordinates; the engine converts each

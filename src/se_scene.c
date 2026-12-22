@@ -354,9 +354,17 @@ void scene_begin(pax_buf_t* fb) {
     s_frame++;
     if (s_frame == 0) s_frame = 1;
     // The internal plane has no stamps: it is emptied instead, which
-    // for internal SRAM costs less than a stamp compare per pixel.
+    // for internal SRAM costs less than a stamp compare per pixel. Not
+    // here but by whoever draws, column by column (dz_clear): by both
+    // cores, into the cache the drawing then finds it in, and only the
+    // columns something is drawn in.
     s_dz_on = s_dz != NULL && s_div == 2;
-    if (s_dz_on) memset(s_dz, 0, SCENE_DZ_PIXELS * sizeof(uint16_t));
+}
+
+// Empty the internal depth plane's columns x0..x1 (target pixels).
+static void dz_clear(int x0, int x1) {
+    if (!s_dz_on || x0 > x1) return;
+    memset(s_dz + x0 * s_raw_stride, 0, (size_t)(x1 - x0 + 1) * (size_t)s_raw_stride * sizeof(uint16_t));
 }
 
 bool scene_textured_reserve(void) {
@@ -647,6 +655,8 @@ typedef struct {
     uint32_t        wlog2;
     uint32_t        shade;        // 0..32, red and green (to 63 with SE_TRI_GLOW)
     uint32_t        shade_b;      // 0..32, blue (to 63 with SE_TRI_GLOW) -- differs only while a tint is set
+    uint16_t const* shaded;       // the texels with the shade in them (shaded_prepare), or NULL
+    float           vk;           // bytes a row of them, times v: 2 << wlog2
 } ttri_setup_t;
 
 // The scene tint (se_scene.h). 32/32 is "no tint", and then the plain
@@ -658,6 +668,255 @@ void se_scene_set_tint(uint8_t rg, uint8_t b) {
     s_tint_rg = rg > 32 ? 32 : rg;
     s_tint_b  = b > 32 ? 32 : b;
     s_tint_on = s_tint_rg != 32 || s_tint_b != 32;
+}
+
+// --- Shaded copies ---------------------------------------------------------------
+//
+// Nearly every pixel of a textured scene is drawn, and on the badge the
+// arithmetic of drawing one is what the frame waits for. A third of that
+// is the shade: spread the texel, multiply, mask, fold, swap the bytes.
+// But a triangle has ONE shade, and a room has a handful: so a small
+// texture is shaded once per shade it is seen in, whole, into a copy that
+// is kept from frame to frame, and the run below only copies pixels out of
+// it. The same arithmetic on the same texels, so the same picture.
+//
+// The copies are in PSRAM, one block, allocated with the first one; the
+// ones in use sit in the data cache as the texture itself would. A shade
+// nobody has seen before costs a pass SHADED_BUILDS copies at most, and
+// until its turn comes a triangle is drawn as it always was; so is one
+// with a bigger or a cut-out texture.
+//
+// A BLENDED triangle's copy holds the texel's half of the mix: shaded, each
+// channel's low bit off, shifted down (scene_vrun_tex_blend_body), in
+// native byte order. That leaves the top bit free, and it marks a hole.
+#define SHADED_HOLE    0x8000u
+#define SHADED_SLOTS   128    // a power of two; x SHADED_TEXELS x 2 bytes = 256 KB
+#define SHADED_TEXELS  1024   // 32 x 32
+#define SHADED_PROBES  8
+#define SHADED_BUILDS  4      // new copies a pass
+
+typedef struct {
+    uint16_t const* texels;   // NULL: empty
+    uint16_t        n;
+    uint8_t         shade, shade_b;
+    bool            tint, rev, blend;
+    uint32_t        used;     // the pass that last drew with it
+} shaded_slot_t;
+
+static shaded_slot_t s_shaded[SHADED_SLOTS];
+static uint16_t*     s_shaded_px     = NULL;
+static bool          s_shaded_failed = false;
+static uint32_t      s_shaded_pass   = 0;
+static uint8_t*      s_shaded_of     = NULL;   // per textured triangle: its slot, or SHADED_NONE
+#define SHADED_NONE    0xFFu
+
+// A triangle's two factors, with the tint in them (se_scene.h).
+static inline void ttri_shades(se_ttri_t const* t, uint32_t* rg, uint32_t* b) {
+    *rg = (uint32_t)t->shade * s_tint_rg / 32u;
+    *b  = (uint32_t)t->shade * s_tint_b / 32u;
+}
+
+// What the run loops below make of texel t: the same three ways, chosen
+// the same way (scene_vrun_tex).
+static void shaded_build(uint16_t* out, shaded_slot_t const* k) {
+    uint32_t const sh = k->shade, shb = k->shade_b;
+    for (int i = 0; i < k->n; i++) {
+        uint32_t const t = k->texels[i];
+        uint16_t       px;
+        if (sh > 32u || shb > 32u) {
+            uint32_t r = ((t >> 11) * sh) >> 5, g = (((t >> 5) & 0x3Fu) * sh) >> 5, b = ((t & 0x1Fu) * shb) >> 5;
+            if (r > 0x1Fu) r = 0x1Fu;
+            if (g > 0x3Fu) g = 0x3Fu;
+            if (b > 0x1Fu) b = 0x1Fu;
+            px = (uint16_t)((r << 11) | (g << 5) | b);
+        } else if (k->tint) {
+            uint32_t rg = (t & 0xF800u) | ((t & 0x07E0u) << 16);
+            rg          = ((rg * sh) >> 5) & 0x07E0F800u;
+            px          = (uint16_t)(rg | (rg >> 16) | ((((t & 0x001Fu) * shb) >> 5) & 0x001Fu));
+        } else {
+            uint32_t x = (t | (t << 16)) & 0x07E0F81Fu;
+            x          = ((x * sh) >> 5) & 0x07E0F81Fu;
+            px         = (uint16_t)(x | (x >> 16));
+        }
+        if (k->blend) {
+            out[i] = t == SE_TEXEL_CUTOUT ? SHADED_HOLE : (uint16_t)((px & 0xF7DEu) >> 1);
+            continue;
+        }
+        out[i] = k->rev ? (uint16_t)((px >> 8) | (px << 8)) : px;
+    }
+}
+
+// Find or make the copy each textured triangle of the pass draws from. On
+// one core, before any pixel is drawn: the bands only read.
+static void shaded_prepare(void) {
+    if (s_ttri_n == 0 || s_shaded_failed) return;
+    if (s_shaded_px == NULL) {
+        s_shaded_px = heap_caps_malloc((size_t)SHADED_SLOTS * SHADED_TEXELS * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
+        s_shaded_of = heap_caps_malloc(SE_SCENE_TEXTURED_TRI_CAP, MALLOC_CAP_SPIRAM);
+        if (s_shaded_px == NULL || s_shaded_of == NULL) {
+            heap_caps_free(s_shaded_px);
+            heap_caps_free(s_shaded_of);
+            s_shaded_px     = NULL;
+            s_shaded_of     = NULL;
+            s_shaded_failed = true;
+            ESP_LOGW(TAG, "no PSRAM for shaded textures: shading per pixel");
+            return;
+        }
+    }
+    s_shaded_pass++;
+    int builds = 0;
+    for (int i = 0; i < s_ttri_n; i++) {
+        se_ttri_t const* const    t   = &s_ttris[i];
+        se_texture_t const* const tex = t->tex;
+        s_shaded_of[i]                = SHADED_NONE;
+        uint32_t const n              = (uint32_t)tex->w * (uint32_t)tex->h;
+        bool const     blend          = t->blend != 0u;
+        if (n > SHADED_TEXELS || (tex->cutout && !blend)) continue;
+        uint32_t sh, shb;
+        ttri_shades(t, &sh, &shb);
+        if (blend && (sh > 32u || shb > 32u)) continue;  // held at 32 when drawn: not worth a copy
+        shaded_slot_t const want = {.texels = tex->texels, .n = (uint16_t)n, .shade = (uint8_t)sh, .shade_b = (uint8_t)shb,
+                                    .tint = s_tint_on, .rev = s_rev, .blend = blend, .used = s_shaded_pass};
+        uint32_t const      h    = (uint32_t)((uintptr_t)tex->texels >> 4) * 0x9E3779B1u >> 16;
+        int                 at = -1, spare = -1;
+        for (uint32_t p = 0; p < SHADED_PROBES; p++) {
+            int const                  j = (int)((h + sh * 5u + p) & (SHADED_SLOTS - 1));
+            shaded_slot_t const* const k = &s_shaded[j];
+            if (k->texels == want.texels && k->n == want.n && k->shade == want.shade && k->shade_b == want.shade_b &&
+                k->tint == want.tint && k->rev == want.rev && k->blend == want.blend) {
+                at = j;
+                break;
+            }
+            // Else the one drawn with longest ago, never one of this pass.
+            if (k->texels != NULL && k->used == s_shaded_pass) continue;
+            if (spare < 0 || (s_shaded[spare].texels != NULL && (k->texels == NULL || k->used < s_shaded[spare].used))) {
+                spare = j;
+            }
+        }
+        if (at < 0) {
+            if (spare < 0 || builds == SHADED_BUILDS) continue;
+            builds++;
+            at           = spare;
+            s_shaded[at] = want;
+            shaded_build(&s_shaded_px[at * SHADED_TEXELS], &want);
+        }
+        s_shaded[at].used = s_shaded_pass;
+        s_shaded_of[i]    = (uint8_t)at;
+    }
+}
+
+// The shaded copy textured triangle `i` draws from, or NULL.
+static inline uint16_t const* shaded_for(int i) {
+    if (s_shaded_of == NULL || s_shaded_of[i] == SHADED_NONE) return NULL;
+    return &s_shaded_px[(int)s_shaded_of[i] * SHADED_TEXELS];
+}
+
+void scene_texels_gone(uint16_t const* texels) {
+    for (int i = 0; i < SHADED_SLOTS; i++) {
+        if (s_shaded[i].texels == texels) s_shaded[i].texels = NULL;
+    }
+}
+
+// A run out of a shaded copy. False, with nothing drawn, if this run is
+// not one the shortcuts below are exact for.
+//
+// `us` and `vs` are carried times 2 and times 2 x the row, which costs a
+// float nothing in precision: truncated and masked they ARE the byte
+// offsets of the column and the row, without a shift or an add. That holds
+// for coordinates that are not negative, where the plain loop's (int) and
+// this one round the same way; and the depth needs no clamp if it stays in
+// 16 bits: below zero it loses the signed compare as a clamped 0 would.
+// Each of the three changes one way only along a run, so its two ends
+// answer for all of it, the far one with room for the rounding that adding
+// up along the run gathers.
+static inline __attribute__((always_inline))
+bool scene_vrun_shaded_body(raster_target_t* rt, int lx, int y_top, int y_bot, ttri_setup_t const* st, bool const d16,
+                            bool const blend) {
+    float const fx = (float)lx, fy = (float)y_top;
+    float       d  = st->Ad * fx + st->Bd * fy + st->Cd;
+    float       us = st->Au * fx + st->Bu * fy + st->Cu;
+    float       vs = st->Av * fx + st->Bv * fy + st->Cv;
+    float const Bd = st->Bd;
+    int         cnt  = y_bot - y_top + 1;
+    float const last = (float)(cnt - 1);
+    if (!(d < 65000.0f && d + Bd * last < 65000.0f && us >= 0.0f && vs >= 0.0f &&
+          us + st->Bu * last >= us * (1.0f / 4096.0f) && vs + st->Bv * last >= vs * (1.0f / 4096.0f))) {
+        return false;
+    }
+    float const Bu = st->Bu * 2.0f, Bv = st->Bv * st->vk;
+    us *= 2.0f;
+    vs *= st->vk;
+    uint8_t const* const tx = (uint8_t const*)st->shaded;
+    uint32_t const       wm = st->wmask * 2u, hm = st->hmask << (st->wlog2 + 1u);
+    uint32_t const       frame = s_frame, fhi = frame << 16;
+    bool const           rev = s_rev;
+    int const            idx = rt_index(rt, lx, y_top);
+    uint16_t*            fp  = rt->fb + idx;
+    uint32_t*            dp  = rt->ds + idx;
+    uint16_t*            zp  = rt->dz + idx;
+    rt->ttri_px += cnt;
+    rt->ttri_sp++;
+#define SHADED_PIXEL(o)                                                                          \
+    do {                                                                                         \
+        int const di = (int)d;                                                                   \
+        int       stored;                                                                        \
+        if (d16) {                                                                               \
+            stored = zp[-(o)];                                                                   \
+        } else {                                                                                 \
+            uint32_t const cell = dp[-(o)];                                                      \
+            stored              = (cell >> 16) == frame ? (int)(cell & 0xFFFFu) : 0;             \
+        }                                                                                        \
+        if (di > stored) {                                                                       \
+            /* di >= 1 here, so d >= 1: the divide is safe. */                                   \
+            float const inv = 1.0f / d;                                                          \
+            if (!blend) {                                                                        \
+                if (d16) zp[-(o)] = (uint16_t)di;                                                \
+                else     dp[-(o)] = fhi | (uint32_t)di;                                          \
+            }                                                                                    \
+            uint32_t const tu = (uint32_t)(int)(us * inv) & wm;                                  \
+            uint32_t const tv = (uint32_t)(int)(vs * inv) & hm;                                  \
+            uint32_t const t  = *(uint16_t const*)(tx + tv + tu);                                \
+            if (!blend) {                                                                        \
+                fp[-(o)] = (uint16_t)t;                                                          \
+            } else if (t != SHADED_HOLE) {                                                       \
+                if (d16) zp[-(o)] = (uint16_t)di;                                                \
+                else     dp[-(o)] = fhi | (uint32_t)di;                                          \
+                uint32_t dst = fp[-(o)];                                                         \
+                if (rev) dst = (dst >> 8) | (dst << 8);                                          \
+                uint32_t px = t + ((dst & 0xF7DEu) >> 1);                                        \
+                if (rev) px = (px >> 8) | (px << 8);                                             \
+                fp[-(o)] = (uint16_t)px;                                                         \
+            }                                                                                    \
+        }                                                                                        \
+        d  += Bd;                                                                                \
+        us += Bu;                                                                                \
+        vs += Bv;                                                                                \
+    } while (0)
+    for (; cnt >= 4; cnt -= 4) {
+        SHADED_PIXEL(0);
+        SHADED_PIXEL(1);
+        SHADED_PIXEL(2);
+        SHADED_PIXEL(3);
+        fp -= 4;
+        if (d16) zp -= 4;
+        else     dp -= 4;
+    }
+    for (int o = 0; o < cnt; o++) SHADED_PIXEL(o);
+#undef SHADED_PIXEL
+    return true;
+}
+
+static bool scene_vrun_shaded16(raster_target_t* rt, int lx, int y_top, int y_bot, ttri_setup_t const* st) {
+    return scene_vrun_shaded_body(rt, lx, y_top, y_bot, st, true, false);
+}
+
+static bool scene_vrun_shaded32(raster_target_t* rt, int lx, int y_top, int y_bot, ttri_setup_t const* st) {
+    return scene_vrun_shaded_body(rt, lx, y_top, y_bot, st, false, false);
+}
+
+static bool scene_vrun_shaded_blend(raster_target_t* rt, int lx, int y_top, int y_bot, ttri_setup_t const* st) {
+    return rt->dz_on ? scene_vrun_shaded_body(rt, lx, y_top, y_bot, st, true, true)
+                     : scene_vrun_shaded_body(rt, lx, y_top, y_bot, st, false, true);
 }
 
 static inline __attribute__((always_inline))
@@ -936,6 +1195,10 @@ static inline void scene_vrun_tex(raster_target_t* rt, int lx, int y_top, int y_
     if (y_top < rt->vp_y0) y_top = rt->vp_y0;
     if (y_bot > rt->vp_y1) y_bot = rt->vp_y1;
     if (y_top > y_bot) return;
+    if (st->shaded != NULL && (rt->dz_on ? scene_vrun_shaded16(rt, lx, y_top, y_bot, st)
+                                         : scene_vrun_shaded32(rt, lx, y_top, y_bot, st))) {
+        return;
+    }
     if (st->shade > 32u || st->shade_b > 32u) {
         if (rt->dz_on) scene_vrun_tex_bright_body(rt, lx, y_top, y_bot, st, true);
         else         scene_vrun_tex_bright_body(rt, lx, y_top, y_bot, st, false);
@@ -1059,6 +1322,7 @@ static inline void scene_vrun_tex_blend(raster_target_t* rt, int lx, int y_top, 
     if (y_top < rt->vp_y0) y_top = rt->vp_y0;
     if (y_bot > rt->vp_y1) y_bot = rt->vp_y1;
     if (y_top > y_bot) return;
+    if (st->shaded != NULL && scene_vrun_shaded_blend(rt, lx, y_top, y_bot, st)) return;
     if (s_tint_on) {
         if (rt->dz_on) scene_vrun_tex_blend_body(rt, lx, y_top, y_bot, st, true, true);
         else            scene_vrun_tex_blend_body(rt, lx, y_top, y_bot, st, false, true);
@@ -1068,7 +1332,13 @@ static inline void scene_vrun_tex_blend(raster_target_t* rt, int lx, int y_top, 
     else            scene_vrun_tex_blend_body(rt, lx, y_top, y_bot, st, false, false);
 }
 
-static void scene_raster_ttri(raster_target_t* rt, se_ttri_t const* t) {
+// Within what a shaded run can carry times 2 x the row in an int: always,
+// but for a texture repeated some hundreds of thousands of times.
+static inline bool texel_small(float qw, float w) {
+    return qw <= 524288.0f * w;
+}
+
+static void scene_raster_ttri(raster_target_t* rt, se_ttri_t const* t, uint16_t const* shaded) {
     se_tvtx_t const a = t->v[0], b = t->v[1], c = t->v[2];
     if (beside_target(rt, a.sx, b.sx, c.sx)) return;
     float const ex1 = b.sx - a.sx, ey1 = b.sy - a.sy;
@@ -1098,8 +1368,10 @@ static void scene_raster_ttri(raster_target_t* rt, se_ttri_t const* t) {
     st.wlog2  = t->tex->w_log2;
     // The tint rides on the triangle's own shade, so the inner loop pays
     // two multiplies and no arithmetic beyond them (se_scene.h).
-    st.shade   = (uint32_t)t->shade * s_tint_rg / 32u;
-    st.shade_b = (uint32_t)t->shade * s_tint_b / 32u;
+    ttri_shades(t, &st.shade, &st.shade_b);
+    st.vk      = (float)(2u << st.wlog2);
+    st.shaded  = texel_small(a.uw, a.w) && texel_small(b.uw, b.w) && texel_small(c.uw, c.w) &&
+                 texel_small(a.vw, a.w) && texel_small(b.vw, b.w) && texel_small(c.vw, c.w) ? shaded : NULL;
     bool const cutout = t->tex->cutout;
     bool const blend  = t->blend != 0u;
     // Brighter than full (SE_TRI_GLOW) only on an opaque triangle: the
@@ -1158,7 +1430,7 @@ void se_scene_raster_textured(void) {
     if (s_ttris == NULL || s_fb == NULL || s_ds == NULL) return;
     int64_t const t0 = esp_timer_get_time();
     for (int i = 0; i < s_ttri_n; i++) {
-        scene_raster_ttri(&s_rt, &s_ttris[i]);
+        scene_raster_ttri(&s_rt, &s_ttris[i], shaded_for(i));
     }
     s_stat_ttri_us = esp_timer_get_time() - t0;
 }
@@ -1827,6 +2099,7 @@ static void zbuf_prepare(void* user) {
 
 typedef struct {
     atomic_int        next;        // the next band nobody has taken
+    atomic_int        finished;    // bit b: band b is drawn
     atomic_int        claimed;     // 0: the worker may still join this job
     SemaphoreHandle_t go, done;
     raster_target_t   part[2];     // what each core drew: [0] the caller, [1] the worker
@@ -1835,6 +2108,62 @@ typedef struct {
 
 static raster_job_t* s_job        = NULL;
 static bool          s_job_failed = false;   // could not be set up: stay on one core
+
+// The columns this pass draws in, or tests depth in: nobody reads the depth
+// of any other, so only these are emptied. Lines and points are not looked
+// at one by one: with any of them, the whole viewport.
+static int s_dz_x0, s_dz_x1;
+
+static void dz_extent(void) {
+    float lo = (float)DISPLAY_LOG_W, hi = -1.0f;
+    for (int i = 0; i < s_tri_n; i++) {
+        for (int k = 0; k < 3; k++) {
+            float const x = s_tris[i].v[k].sx;
+            if (x < lo) lo = x;
+            if (x > hi) hi = x;
+        }
+    }
+    for (int i = 0; i < s_ttri_n; i++) {
+        for (int k = 0; k < 3; k++) {
+            float const x = s_ttris[i].v[k].sx;
+            if (x < lo) lo = x;
+            if (x > hi) hi = x;
+        }
+    }
+    s_dz_x0 = s_rt.vp_x0;
+    s_dz_x1 = s_rt.vp_x1;
+    if (s_line_n > 0 || s_pt_n > 0) return;
+    if (lo > (float)s_dz_x0) s_dz_x0 = lo < (float)DISPLAY_LOG_W ? (int)lo : DISPLAY_LOG_W;
+    if (hi < (float)s_dz_x1) s_dz_x1 = hi > -1.0f ? (int)hi + 1 : -1;
+    if (s_dz_x1 > s_rt.vp_x1) s_dz_x1 = s_rt.vp_x1;
+}
+
+// scene_set_columns_ready(): who wants to know, and how far it was told.
+static se_columns_ready_fn s_ready_fn   = NULL;
+static void*               s_ready_user = NULL;
+static int                 s_ready_x    = 0;
+
+void scene_set_columns_ready(se_columns_ready_fn fn, void* user) {
+    s_ready_fn   = fn;
+    s_ready_user = user;
+}
+
+static void columns_ready(int x_end) {
+    if (s_ready_fn == NULL || x_end <= s_ready_x) return;
+    s_ready_x = x_end;
+    s_ready_fn(x_end, s_ready_user);
+}
+
+// Between two bands, on the caller's core only: tell the game how far the
+// bands are done without a gap. Lines and points come after the bands and
+// go anywhere, so with any of those nothing is ready before the end.
+static void bands_ready(void) {
+    if (s_ready_fn == NULL || s_line_n > 0 || s_pt_n > 0) return;
+    unsigned const done = (unsigned)atomic_load(&s_job->finished);
+    int            n    = 0;
+    while (n < RASTER_BANDS && (done >> n & 1u)) n++;
+    if (n > 0) columns_ready(s_rt.vp_x0 + (s_rt.vp_x1 - s_rt.vp_x0 + 1) * n / RASTER_BANDS);
+}
 
 static void raster_bands(int who) {
     raster_target_t* const rt    = &s_job->part[who];
@@ -1845,17 +2174,23 @@ static void raster_bands(int who) {
         if (band >= RASTER_BANDS) return;
         rt->vp_x0 = x0 + width * band / RASTER_BANDS;
         rt->vp_x1 = x0 + width * (band + 1) / RASTER_BANDS - 1;
-        if (rt->vp_x0 > rt->vp_x1) continue;
+        if (rt->vp_x0 > rt->vp_x1) {
+            atomic_fetch_or(&s_job->finished, 1 << band);
+            continue;
+        }
+        dz_clear(rt->vp_x0 > s_dz_x0 ? rt->vp_x0 : s_dz_x0, rt->vp_x1 < s_dz_x1 ? rt->vp_x1 : s_dz_x1);
         int64_t const t0 = esp_timer_get_time();
         for (int i = 0; i < s_tri_n; i++) {
             scene_raster_tri(rt, s_tris[i].v[0], s_tris[i].v[1], s_tris[i].v[2], s_tris[i].packed);
         }
         int64_t const t1 = esp_timer_get_time();
         if (s_ttris != NULL) {
-            for (int i = 0; i < s_ttri_n; i++) scene_raster_ttri(rt, &s_ttris[i]);
+            for (int i = 0; i < s_ttri_n; i++) scene_raster_ttri(rt, &s_ttris[i], shaded_for(i));
         }
         s_job->tri_us[who]  += t1 - t0;
         s_job->ttri_us[who] += esp_timer_get_time() - t1;
+        atomic_fetch_or(&s_job->finished, 1 << band);
+        if (who == 0) bands_ready();
     }
 }
 
@@ -1903,6 +2238,7 @@ static bool raster_dual(void) {
         s_job->ttri_us[i] = 0;
     }
     atomic_store(&s_job->next, 0);
+    atomic_store(&s_job->finished, 0);
     atomic_store(&s_job->claimed, 0);   // last: from here on the worker may read the job
     xSemaphoreGive(s_job->go);
     raster_bands(0);
@@ -1923,7 +2259,9 @@ static bool raster_dual(void) {
 
 static void zbuf_rasterize(void* user) {
     (void)user;
+    dz_extent();
     if (!raster_dual()) {
+        dz_clear(s_dz_x0, s_dz_x1);
         int64_t const t_r0 = esp_timer_get_time();
         // Triangles first (per-pixel z-test makes their order irrelevant), in
         // submission order -- identical to the old immediate path.
@@ -2008,6 +2346,9 @@ void scene_prepare(se_render_mode_t mode) {
     scene_cull_pass();    // frustum cull (opt-in; no-op when disabled)
     scene_order_pass();   // front-to-back order (opt-in; no-op when disabled)
     se_renderer_t const* const r = renderer_for(mode);
+    // The built-in renderer empties what it draws in, as it draws. Any
+    // other finds the whole depth plane empty, as scene_begin() left it.
+    if (r->rasterize != zbuf_rasterize) dz_clear(0, DISPLAY_LOG_W / 2 - 1);
     r->prepare(r->user);
 }
 
@@ -2032,8 +2373,11 @@ void scene_rasterize(se_render_mode_t mode) {
     s_stat_pt_n    = s_pt_n;
     s_stat_pt_us   = 0;   // likewise for the point pass
 
+    shaded_prepare();
     se_renderer_t const* const r = renderer_for(mode);
+    s_ready_x = 0;
     r->rasterize(r->user);
+    columns_ready(s_vp_x1 + 1);
     s_stat_tri_px  = s_rt.tri_px;
     s_stat_ttri_px = s_rt.ttri_px;
     s_stat_tri_sp  = s_rt.tri_sp;

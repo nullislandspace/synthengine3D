@@ -142,6 +142,15 @@ bool se_ppa_blit_rect(pax_buf_t* fb, uint32_t job_id, se_ppa_layer_t const* laye
 // must come from memory (se_ppa_buf_invalidate).
 bool se_ppa_blit_scaled(pax_buf_t* fb, uint32_t job_id, se_ppa_layer_t const* layer, int factor);
 
+// The same for a part of the layer: its w x h rectangle at (src_x, src_y),
+// scaled up, with its top-left at (dst_x, dst_y) of `fb`. The scaler
+// interpolates and sees only this rectangle, so its outermost pixels are
+// not the ones a blit of the whole layer gives, except at the layer's own
+// edges.
+bool se_ppa_blit_scaled_rect(pax_buf_t* fb, uint32_t job_id, se_ppa_layer_t const* layer,
+                             int src_x, int src_y, int w, int h,
+                             int dst_x, int dst_y, int factor);
+
 // For a layer the CPU draws into every frame and the PPA reads (and may
 // also fill): write the CPU's pixels back to PSRAM AND drop them from the
 // cache, so the PPA reads the finished frame and the CPU's next frame
