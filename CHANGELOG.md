@@ -1,4 +1,4 @@
-## [Unreleased]
+## [2.9] — 2026-12-27
 
 ### Added — `se_scene_options_t.dual_core`, triangles on both cores
 
@@ -46,6 +46,11 @@ world had been loaded: more pop-in.
 **What a game has to do**: nothing; it is off by default. With it on, the
 triangle times of `scene_raster_stats()` and `scene_textured_stats()` are
 summed over both cores. A custom renderer is not affected.
+
+Turning `dual_core` off (between `scene_render()` calls) stops the worker
+task and frees its job, so the next dual frame starts it fresh; it also
+resets a failed start, so a worker that could not be set up is retried
+instead of staying permanently single-core.
 
 ## [2.8] — 2026-11-29
 
