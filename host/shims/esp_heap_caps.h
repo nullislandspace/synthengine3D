@@ -11,3 +11,4 @@
 #define heap_caps_calloc(k, n, caps)  calloc((k), (n))
 #define heap_caps_realloc(p, n, caps) realloc((p), (n))
 #define heap_caps_free(p)             free(p)
+#define heap_caps_get_largest_free_block(caps) ((size_t)1 << 30)
