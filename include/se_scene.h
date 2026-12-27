@@ -454,7 +454,9 @@ typedef struct {
     // so the picture is bit for bit the same; lines and points are drawn
     // afterwards on the caller's core. Built-in renderer only. A task on
     // core 1 (SE_SCENE_WORKER_PRIO, se_config.h) starts with the first
-    // frame that asks for it. For a game with time to spare on core 1:
+    // frame that asks for it, and stops when this is turned off (between
+    // scene_render() calls). Turning it off also resets a failed start,
+    // so the next dual frame retries. For a game with time to spare on core 1:
     // one that keeps it busy gets less of that work done. While this is on, the times of
     // scene_raster_stats() and scene_textured_stats() for triangles are
     // summed over both cores: work, not wallclock.
@@ -462,8 +464,9 @@ typedef struct {
 } se_scene_options_t;
 
 // Set / read the optional-pass configuration. Takes effect from the next
-// scene_render(). Passing NULL resets to defaults (both OFF). Toggling
-// one pass independently is a get-modify-set on the returned struct.
+// scene_render(). Turning dual_core off stops its worker, so call it
+// between scene_render() calls. Passing NULL resets to defaults (both OFF).
+// Toggling one pass independently is a get-modify-set on the returned struct.
 void               scene_set_options(se_scene_options_t const* opts);
 se_scene_options_t scene_get_options(void);
 

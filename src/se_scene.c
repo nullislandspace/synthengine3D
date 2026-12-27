@@ -1529,6 +1529,8 @@ void se_scene_raster_points(void) {
 // normals and already cull back faces at emit time (e.g. render.c's
 // emit_cube), which is both cheaper and safe regardless of winding.
 
+static void raster_worker_stop(void);
+
 void scene_set_options(se_scene_options_t const* opts) {
     if (opts == NULL) {
         s_opts.frustum_cull = false;
@@ -1536,6 +1538,11 @@ void scene_set_options(se_scene_options_t const* opts) {
         s_opts.dual_core    = false;
     } else {
         s_opts = *opts;
+    }
+    if (!s_opts.dual_core) {
+        // Between scene_render() calls only: stops the core-1 worker (if
+        // running) and lets the next dual_core frame retry a failed start.
+        raster_worker_stop();
     }
 }
 
@@ -1828,7 +1835,8 @@ static void zbuf_prepare(void* user) {
 typedef struct {
     atomic_int        next;        // the next band nobody has taken
     atomic_int        claimed;     // 0: the worker may still join this job
-    SemaphoreHandle_t go, done;
+    atomic_int        stop;        // 1: exit on the next go wake
+    SemaphoreHandle_t go, done, stopped;
     raster_target_t   part[2];     // what each core drew: [0] the caller, [1] the worker
     int64_t           tri_us[2], ttri_us[2];
 } raster_job_t;
@@ -1863,6 +1871,10 @@ static void raster_worker_task(void* arg) {
     (void)arg;
     for (;;) {
         xSemaphoreTake(s_job->go, portMAX_DELAY);
+        if (atomic_load(&s_job->stop) != 0) {
+            xSemaphoreGive(s_job->stopped);
+            return;
+        }
         if (atomic_exchange(&s_job->claimed, 1) != 0) continue;  // called off
         raster_bands(1);
         xSemaphoreGive(s_job->done);
@@ -1876,9 +1888,11 @@ static bool raster_worker_start(void) {
     if (job != NULL) {
         job->go   = xSemaphoreCreateBinary();
         job->done = xSemaphoreCreateBinary();
+        job->stopped = xSemaphoreCreateBinary();
         atomic_init(&job->claimed, 1);   // no job yet
+        atomic_init(&job->stop, 0);
         s_job     = job;   // the task reads it as soon as it runs
-        if (job->go != NULL && job->done != NULL &&
+        if (job->go != NULL && job->done != NULL && job->stopped != NULL &&
             xTaskCreatePinnedToCore(raster_worker_task, "se_raster", RASTER_WORKER_STACK, NULL,
                                     SE_SCENE_WORKER_PRIO, NULL, RASTER_WORKER_CORE) == pdPASS) {
             return true;
@@ -1886,11 +1900,33 @@ static bool raster_worker_start(void) {
         s_job = NULL;
         if (job->go != NULL) vSemaphoreDelete(job->go);
         if (job->done != NULL) vSemaphoreDelete(job->done);
+        if (job->stopped != NULL) vSemaphoreDelete(job->stopped);
         heap_caps_free(job);
     }
     s_job_failed = true;
     ESP_LOGW(TAG, "no second raster core: drawing on one");
     return false;
+}
+
+// Stop the worker, if any, and free its job. The caller must be between
+// scene_render() calls, so no job is in flight. The worker exits itself
+// after the stop wake and acknowledges on `stopped`, so the job can
+// then be freed without racing the task.
+static void raster_worker_stop(void) {
+    if (s_job == NULL) {
+        s_job_failed = false;  // retry on the next dual_core frame
+        return;
+    }
+    atomic_store(&s_job->stop, 1);
+    xSemaphoreGive(s_job->go);
+    xSemaphoreTake(s_job->stopped, portMAX_DELAY);
+    raster_job_t* const job = s_job;
+    s_job = NULL;
+    if (job->go != NULL) vSemaphoreDelete(job->go);
+    if (job->done != NULL) vSemaphoreDelete(job->done);
+    if (job->stopped != NULL) vSemaphoreDelete(job->stopped);
+    heap_caps_free(job);
+    s_job_failed = false;
 }
 
 // The flat and the textured triangles, on both cores. False: not set up,
