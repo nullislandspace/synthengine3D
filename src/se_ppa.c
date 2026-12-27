@@ -452,17 +452,26 @@ bool se_ppa_blit_rect(pax_buf_t* fb, uint32_t job_id, se_ppa_layer_t const* laye
 }
 
 bool se_ppa_blit_scaled(pax_buf_t* fb, uint32_t job_id, se_ppa_layer_t const* layer, int factor) {
+    if (layer == NULL) {
+        return false;
+    }
+    return se_ppa_blit_scaled_rect(fb, job_id, layer, 0, 0, pax_buf_get_width(&layer->buf),
+                                   pax_buf_get_height(&layer->buf), 0, 0, factor);
+}
+
+bool se_ppa_blit_scaled_rect(pax_buf_t* fb, uint32_t job_id, se_ppa_layer_t const* layer,
+                             int src_x, int src_y, int w, int h,
+                             int dst_x, int dst_y, int factor) {
     if (!s_inited || fb == NULL || layer == NULL || layer->pixels == NULL || factor < 1) {
         return false;
     }
     pax_buf_t const* lb = &layer->buf;
-    int const        w  = pax_buf_get_width(lb), h = pax_buf_get_height(lb);
-    // The whole layer, and the block it becomes on the screen: the same
+    // The part of the layer, and the block it becomes on the screen: the same
     // orientation, so the raw block scales by `factor` both ways.
     raw_blk_t const s = rect_to_raw((uint32_t)pax_buf_get_width_raw(lb), (uint32_t)pax_buf_get_height_raw(lb),
-                                    pax_buf_get_orientation(lb), 0, 0, w, h);
+                                    pax_buf_get_orientation(lb), src_x, src_y, w, h);
     raw_blk_t const d = rect_to_raw((uint32_t)pax_buf_get_width_raw(fb), (uint32_t)pax_buf_get_height_raw(fb),
-                                    pax_buf_get_orientation(fb), 0, 0, w * factor, h * factor);
+                                    pax_buf_get_orientation(fb), dst_x, dst_y, w * factor, h * factor);
     if (!s.ok || !d.ok) {
         ESP_LOGW(TAG, "blit_scaled: %dx%d x%d unsupported/out of bounds", w, h, factor);
         return false;

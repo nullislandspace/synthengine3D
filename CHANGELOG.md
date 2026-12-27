@@ -1,5 +1,30 @@
 ## [Unreleased]
 
+### Changed — small textures are drawn from shaded copies
+
+A texture of up to 1024 texels (32 x 32) is shaded once for every shade it is
+seen in, into a copy in PSRAM (264 KB in all, allocated with the first textured
+triangle), and the inner loop only copies pixels. Opaque and blended triangles
+use it; cut-out and larger textures are drawn as before. Same pixels:
+`make -C host raster` compares with and without the copies, on one core and on
+two. Without the memory, everything is shaded per pixel as before.
+
+**Texels must not be rewritten in place** after a texture has been drawn: its
+copies would keep the old ones.
+
+The internal depth plane is now emptied band by band as it is drawn, by both
+cores, and only in the columns that are used.
+
+### Added — `scene_set_columns_ready()` and `se_ppa_blit_scaled_rect()`
+
+A callback that says, while `scene_render()` draws, how many columns from the
+left are finished, and an upscale of a part of a layer. Together they let the
+PPA start on a quarter-resolution frame before the last of it is drawn.
+
+Measured on a Tanmatsu with Portals, eight chambers, two cores, mean render
+time with everything above: quarter resolution 21.2 to 15.5 ms, full
+resolution 78.1 to 61.2 ms.
+
 ### Added — `se_scene_options_t.dual_core`, triangles on both cores
 
 Opt in with `scene_set_options()`. The viewport is cut into eight bands of

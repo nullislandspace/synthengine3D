@@ -470,7 +470,9 @@ scene_textured_tri(v, metal, 0);
 - **Cost.** The divide and the texel fetch only happen for pixels that pass the
   depth test, but that is still far more work per pixel than a flat fill.
   `scene_textured_stats()` reports the pass separately from
-  `scene_raster_stats()`. See the showreel's `devdocs/performance.md` for
+  `scene_raster_stats()`. A texture of up to 32 x 32 is drawn from copies with
+  the shade already in them, which are kept from frame to frame, so do not
+  rewrite a texture's texels once it has been drawn. See the showreel's `devdocs/performance.md` for
   measured numbers.
 
 ## Tuning notes

@@ -38,12 +38,19 @@ static float rnd(float lo, float hi) {
     return lo + (hi - lo) * (float)(s_seed >> 8) / 16777215.0f;
 }
 
-static void draw_scene(uint32_t seed, uint16_t* px, bool dual) {
+// `plain`: without the shaded copies (se_scene.c), every pixel shaded as it is drawn.
+static void draw_scene(uint32_t seed, uint16_t* px, bool dual, bool plain) {
+    static uint8_t* of;  // which copy each triangle draws from: out of the way for a plain scene
+    if (s_shaded_of != NULL) of = s_shaded_of;
+    s_shaded_of     = plain ? NULL : of;
+    s_shaded_failed = plain;
     static se_texture_t tex[2];
     for (int i = 0; i < 2; i++) {
         tex[i].texels = s_texels[i];
-        tex[i].w = tex[i].h = 64;
-        tex[i].w_log2       = 6;
+        // Small ones are drawn from shaded copies, 64 x 64 are not.
+        bool const small = seed % 4 != 3;
+        tex[i].w = tex[i].h = small ? 32 : 64;
+        tex[i].w_log2       = small ? 5 : 6;
         tex[i].cutout       = i == 1;
     }
     s_seed        = seed;
@@ -55,7 +62,8 @@ static void draw_scene(uint32_t seed, uint16_t* px, bool dual) {
     se_scene_set_tint((seed % 3) == 0 ? 20 : 32, 32);
     scene_begin(&buf);
     render_set_camera_6dof(0, 0, 0, rnd(-3, 3), rnd(-1, 1), rnd(-1, 1));
-    int const n = (int)rnd(0, 400);
+    int const   n = (int)rnd(0, 400);
+    float const u = seed % 7 == 0 ? -2.0f : 0.0f;  // now and then left of the texture's edge
     for (int i = 0; i < n; i++) {
         float v[9];
         float const cx = rnd(-8, 8), cy = rnd(-8, 8), cz = rnd(-8, 8), r = i % 7 == 0 ? 8.0f : 1.0f;
@@ -64,9 +72,9 @@ static void draw_scene(uint32_t seed, uint16_t* px, bool dual) {
         if (i % 3 == 0) {
             scene_tri(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], argb, 0);
         } else {
-            se_tex_vertex_t const tv[3] = {{v[0], v[1], v[2], rnd(0, 4), rnd(0, 4)},
-                                           {v[3], v[4], v[5], rnd(0, 4), rnd(0, 4)},
-                                           {v[6], v[7], v[8], rnd(0, 4), rnd(0, 4)}};
+            se_tex_vertex_t const tv[3] = {{v[0], v[1], v[2], rnd(u, 4), rnd(u, 4)},
+                                           {v[3], v[4], v[5], rnd(u, 4), rnd(u, 4)},
+                                           {v[6], v[7], v[8], rnd(u, 4), rnd(u, 4)}};
             uint32_t const fl = i % 3 == 1 ? 0 : i % 2 ? SE_TRI_BLEND : SE_TRI_GLOW(8);
             scene_textured_tri(tv, &tex[i % 5 == 0], fl);
         }
@@ -90,7 +98,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 64 * 64; i++) s_texels[t][i] = (uint16_t)(t && i % 3 == 0 ? 0 : rnd(1, 65535));
     scene_init();
     if (!scene_textured_reserve()) return 1;
-    int64_t drawn = 0;
+    int64_t drawn = 0, copied = 0;
     for (int i = 1; i <= scenes; i++) {
         // Both buffers and both depth planes start from the same bytes:
         // what a scene leaves alone has to be left alone by both.
@@ -98,7 +106,7 @@ int main(int argc, char** argv) {
         memset(s_fb_b, 0x5A, sizeof(s_fb_b));
         memset(s_ds, 0, sizeof(s_ds_a));
         uint16_t const frame = s_frame;
-        draw_scene((uint32_t)i, s_fb_a, false);
+        draw_scene((uint32_t)i, s_fb_a, false, true);
         int64_t const px1 = s_stat_tri_px + s_stat_ttri_px;
         drawn += px1;
         memcpy(s_ds_a, s_ds, sizeof(s_ds_a));
@@ -109,16 +117,24 @@ int main(int argc, char** argv) {
             printf("%d %08x\n", i, (unsigned)fnv(h, s_dz_a, sizeof(s_dz_a)));
             continue;
         }
-        memset(s_ds, 0, sizeof(s_ds_a));
-        s_frame = frame;  // the same stamp, so the stamped depth compares
-        draw_scene((uint32_t)i, s_fb_b, true);
-        if (memcmp(s_fb_a, s_fb_b, sizeof(s_fb_a)) != 0 || memcmp(s_ds_a, s_ds, sizeof(s_ds_a)) != 0 ||
-            (s_dz != NULL && memcmp(s_dz_a, s_dz, sizeof(s_dz_a)) != 0) ||
-            px1 != s_stat_tri_px + s_stat_ttri_px) {
-            printf("scene %d: two cores draw a different picture\n", i);
-            return 1;
+        // From the copies, on one core and on two; the second time they are
+        // there already.
+        for (int k = 0; k < 2; k++) {
+            memset(s_fb_b, 0x5A, sizeof(s_fb_b));
+            memset(s_ds, 0, sizeof(s_ds_a));
+            s_frame = frame;  // the same stamp, so the stamped depth compares
+            draw_scene((uint32_t)i, s_fb_b, k == 1, false);
+            for (int j = 0; j < SHADED_SLOTS; j++) copied += s_shaded[j].texels != NULL && s_shaded[j].used == s_shaded_pass;
+            if (memcmp(s_fb_a, s_fb_b, sizeof(s_fb_a)) != 0 || memcmp(s_ds_a, s_ds, sizeof(s_ds_a)) != 0 ||
+                (s_dz != NULL && memcmp(s_dz_a, s_dz, sizeof(s_dz_a)) != 0) ||
+                px1 != s_stat_tri_px + s_stat_ttri_px) {
+                printf("scene %d: %s a different picture\n", i, k ? "two cores draw" : "the shaded copies give");
+                return 1;
+            }
         }
     }
-    if (!hash) printf("raster test OK: %d scenes, %lld pixels, one core and two alike\n", scenes, (long long)drawn);
+    if (!hash) printf("raster test OK: %d scenes, %lld pixels, one core and two alike, %lld shaded copies drawn from\n",
+                      scenes, (long long)drawn, (long long)copied);
+    if (!hash && copied == 0) return 1;
     return 0;
 }

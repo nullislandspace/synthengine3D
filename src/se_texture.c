@@ -166,6 +166,7 @@ se_texture_t* se_texture_load(char const* path, uint32_t flags) {
 
 void se_texture_unload(se_texture_t* tex) {
     if (tex == NULL) return;
+    scene_texels_gone(tex->texels);
     heap_caps_free(tex->texels);
     free(tex);
 }

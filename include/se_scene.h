@@ -465,6 +465,18 @@ typedef struct {
 // scene_render(). Passing NULL resets to defaults (both OFF). Toggling
 // one pass independently is a get-modify-set on the returned struct.
 void               scene_set_options(se_scene_options_t const* opts);
+
+// Be told while scene_render() draws how much of the picture is finished:
+// every column of the target left of `x_end` is final (target pixels: half
+// the screen's at render scale 2). So a hardware blit can start on the
+// left while the right is still being drawn. Called on the caller's core,
+// between two bands of the two-core path (se_scene_options_t.dual_core),
+// each time with a larger `x_end`, and always once at the end with the
+// right edge of the viewport; on one core, or with lines or points in the
+// frame, only then. The finished columns may still be in the cache. Stays
+// set until set again; NULL: off, the default.
+typedef void (*se_columns_ready_fn)(int x_end, void* user);
+void               scene_set_columns_ready(se_columns_ready_fn fn, void* user);
 se_scene_options_t scene_get_options(void);
 
 // --- Pluggable renderers ---------------------------------------------
